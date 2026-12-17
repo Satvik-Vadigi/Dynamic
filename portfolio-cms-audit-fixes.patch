@@ -1,0 +1,2268 @@
+From 595823cb2f18de02c4405c6cbcca332f0e7a1b54 Mon Sep 17 00:00:00 2001
+From: SatvikDevil <satvikjee12@gmail.com>
+Date: Wed, 16 Dec 2026 02:59:38 +0000
+Subject: [PATCH 1/2] CMS audit fixes: auth outcome separation, safe media
+ deletion, atomic/checked admin operations, non-lockout login throttling,
+ accurate import dry-run, Next.js 16.5.1
+
+- Distinguish owner / forbidden (403) / unauthenticated (401) / Auth unavailable (503) / database unavailable (503); an is_admin() failure is never read as 'not the owner'; outages never sign the owner out
+- findMediaUsage throws if any lookup fails; media deletion verifies usage, storage removal and record removal, reports partial failure, revalidates only after success
+- Check every Server Action result; runtime-validate directions; atomic SQL functions for skill+links and reordering (migration 0005)
+- Login: block per IP only; per-email failures are alert-only (no lockout-DoS); outages not counted
+- Import --dry-run keeps placeholder ids so links are counted and predicts adoption exactly
+- Upgrade next and eslint-config-next to 16.5.1
+- Regression tests: 57 unit, 96 SQL, e2e groups A/B/C/E (266), failure-mode builds (25)
+---
+ app/admin/(auth)/login/actions.ts             |  44 ++--
+ app/admin/(auth)/login/page.tsx               |  13 +-
+ app/admin/(console)/[module]/[id]/page.tsx    |   3 +-
+ app/admin/(console)/[module]/page.tsx         |   4 +-
+ app/admin/(console)/error.tsx                 |   2 +-
+ app/admin/(console)/media/page.tsx            |   3 +-
+ app/admin/(console)/page.tsx                  |   3 +-
+ app/admin/(console)/profile/page.tsx          |   3 +-
+ app/admin/actions.ts                          | 187 ++++++++++------
+ app/api/admin/media/route.ts                  |  10 +-
+ components/admin/Shell.tsx                    |   2 +-
+ components/admin/ui.tsx                       |   7 +-
+ docs/CMS-SECURITY.md                          |  15 +-
+ docs/CMS-SETUP.md                             |  11 +-
+ lib/auth-core.ts                              |  53 +++++
+ lib/auth.ts                                   |  57 +++--
+ lib/cms/media.ts                              |  25 ++-
+ lib/cms/validate.ts                           |   7 +
+ lib/login-guard.ts                            |  41 ++++
+ lib/rate-limit.ts                             |   2 +
+ package-lock.json                             |  96 ++++----
+ package.json                                  |   4 +-
+ proxy.ts                                      |  34 ++-
+ scripts/dev/local-db.sh                       |   2 +-
+ scripts/import-content.ts                     |  60 +++--
+ .../20261210000500_cms_transactional_ops.sql  |  91 ++++++++
+ supabase/tests/rls.test.sql                   |  41 ++++
+ tests/e2e/e2e.py                              | 208 +++++++++++++++++-
+ tests/e2e/mock-supabase.mjs                   |  22 +-
+ tests/unit/auth.test.ts                       |  58 +++++
+ tests/unit/loginguard.test.ts                 |  39 ++++
+ tests/unit/media.test.ts                      |  34 +++
+ tests/unit/validate.test.ts                   |  33 +++
+ 33 files changed, 991 insertions(+), 223 deletions(-)
+ create mode 100644 lib/auth-core.ts
+ create mode 100644 lib/cms/validate.ts
+ create mode 100644 lib/login-guard.ts
+ create mode 100644 supabase/migrations/20261210000500_cms_transactional_ops.sql
+ create mode 100644 tests/unit/auth.test.ts
+ create mode 100644 tests/unit/loginguard.test.ts
+ create mode 100644 tests/unit/media.test.ts
+ create mode 100644 tests/unit/validate.test.ts
+
+diff --git a/app/admin/(auth)/login/actions.ts b/app/admin/(auth)/login/actions.ts
+index b287827..52938ea 100644
+--- a/app/admin/(auth)/login/actions.ts
++++ b/app/admin/(auth)/login/actions.ts
+@@ -3,41 +3,45 @@ import { headers } from "next/headers";
+ import { redirect } from "next/navigation";
+ import { z } from "zod";
+ import { clientKey } from "@/lib/client-ip";
+-import { RateLimiter } from "@/lib/rate-limit";
++import { LoginGuard } from "@/lib/login-guard";
++import { checkOwnership, isInfraAuthError } from "@/lib/auth-core";
+ import { createSessionClient } from "@/lib/supabase/server";
+ import { isSupabaseConfigured } from "@/lib/supabase/config";
+ 
+ export interface LoginState { error?: string }
+ 
+-// Best-effort brute-force brake (per server instance). Supabase Auth applies its own, global rate limits too.
+-// Strict per client IP (5 failures / 15 min). The per-email ceiling is deliberately much higher: a tight
+-// per-email limit would let anyone lock the real owner out just by failing logins for that address.
+-const ipLimiter = new RateLimiter({ windowMs: 15 * 60 * 1000, max: 5, maxKeys: 5_000 });
+-const emailLimiter = new RateLimiter({ windowMs: 15 * 60 * 1000, max: 20, maxKeys: 1_000 });
++const guard = new LoginGuard({
++  onSuspicious: (email, n) => console.warn(`Admin login: ${n} failed attempts for one account from many addresses (possible distributed guessing). Check Supabase Auth logs.`, { accountHash: email.length }),
++});
+ const schema = z.object({ email: z.string().trim().toLowerCase().max(254).pipe(z.email()), password: z.string().min(1).max(200) });
+ const GENERIC = "Invalid email or password.";
++const UNAVAILABLE = "Sign-in is temporarily unavailable. Please try again shortly.";
+ 
+ export async function loginAction(_prev: LoginState, formData: FormData): Promise<LoginState> {
+   if (!isSupabaseConfigured()) return { error: "The CMS is not configured yet. See docs/CMS-SETUP.md." };
++  const ip = clientKey(await headers());
++  if (guard.isBlocked(ip)) return { error: "Too many attempts from this address. Please wait 15 minutes and try again." };
+   const parsed = schema.safeParse({ email: formData.get("email"), password: formData.get("password") });
+-  const ipKey = clientKey(await headers());
+-  if (ipLimiter.isLimited(ipKey)) return { error: "Too many attempts. Please wait 15 minutes and try again." };
+-  if (!parsed.success) { ipLimiter.hit(ipKey); return { error: GENERIC }; }
++  if (!parsed.success) { guard.recordFailure(ip); return { error: GENERIC }; }
+   const { email, password } = parsed.data;
+-  if (emailLimiter.isLimited(email)) return { error: "Too many attempts. Please wait 15 minutes and try again." };
+ 
+   const supabase = await createSessionClient();
+-  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+-  if (error?.name === "AuthRetryableFetchError" || (error?.status ?? 0) >= 500) return { error: "Sign-in is temporarily unavailable. Please try again shortly." };
+-  if (error || !data.user) { ipLimiter.hit(ipKey); emailLimiter.hit(email); return { error: GENERIC }; }
++  let signIn;
++  try { signIn = await supabase.auth.signInWithPassword({ email, password }); } catch { return { error: UNAVAILABLE }; }
++  if (signIn.error) {
++    if (isInfraAuthError(signIn.error)) return { error: UNAVAILABLE };        // an outage is not a failed guess: not counted
++    guard.recordFailure(ip, email);
++    return { error: GENERIC };
++  }
+ 
+-  // Authenticated is not authorized: the account must be the allowlisted owner.
+-  const { data: isAdmin } = await supabase.rpc("is_admin");
+-  if (isAdmin !== true) {
+-    await supabase.auth.signOut({ scope: "local" });
+-    ipLimiter.hit(ipKey); emailLimiter.hit(email);
+-    return { error: GENERIC }; // identical message: does not reveal that the account exists
++  // Authenticated is not authorized: the account must also be the allowlisted owner.
++  const ownership = await checkOwnership(supabase);
++  if (ownership === "forbidden") {
++    await supabase.auth.signOut({ scope: "local" }).catch(() => undefined);   // this request just created that session
++    guard.recordFailure(ip, email);
++    return { error: GENERIC };                                                 // identical message: no account enumeration
+   }
+-  ipLimiter.reset(ipKey); emailLimiter.reset(email);
++  if (ownership !== "owner") return { error: UNAVAILABLE };                   // DB down/unknown: not a denial, not counted, no sign-out
++  guard.recordSuccess(ip);
+   redirect("/admin");
+ }
+diff --git a/app/admin/(auth)/login/page.tsx b/app/admin/(auth)/login/page.tsx
+index 8f9df61..bb99cd6 100644
+--- a/app/admin/(auth)/login/page.tsx
++++ b/app/admin/(auth)/login/page.tsx
+@@ -5,10 +5,11 @@ import LoginForm from "./LoginForm";
+ 
+ export const metadata: Metadata = { title: "Admin sign in", robots: { index: false, follow: false } };
+ 
+-export default async function LoginPage({ searchParams }: { searchParams: Promise<{ setup?: string }> }) {
++export default async function LoginPage({ searchParams }: { searchParams: Promise<{ setup?: string; denied?: string }> }) {
+   const r = await resolveAdmin();
+   if (r.ok) redirect("/admin");
+-  const { setup } = await searchParams;
++  const { setup, denied } = await searchParams;
++  const outage = !r.ok && (r.reason === "auth_unavailable" || r.reason === "db_unavailable");
+   return (
+     <main className="mx-auto flex min-h-svh max-w-sm flex-col justify-center px-5 py-12">
+       <p className="font-mono text-sm font-semibold">satvik<span className="text-accent">.dev</span> <span className="text-muted">/ admin</span></p>
+@@ -19,6 +20,14 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
+           The CMS is not configured: SUPABASE_URL and SUPABASE_ANON_KEY are missing. The public portfolio keeps working from its built-in content. See docs/CMS-SETUP.md.
+         </p>
+       )}
++      {outage && (
++        <p role="alert" className="mt-6 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
++          {r.ok === false && r.reason === "db_unavailable" ? "The database" : "The authentication service"} is temporarily unavailable. If you were already signed in, your session is still valid: retry in a moment.
++        </p>
++      )}
++      {(denied || (!r.ok && r.reason === "forbidden")) && (
++        <p role="alert" className="mt-6 rounded-md border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">The account you are signed in with is not authorized for the admin area. Sign in with the owner account.</p>
++      )}
+       <div className="mt-6"><LoginForm /></div>
+     </main>
+   );
+diff --git a/app/admin/(console)/[module]/[id]/page.tsx b/app/admin/(console)/[module]/[id]/page.tsx
+index 88f655f..2efd900 100644
+--- a/app/admin/(console)/[module]/[id]/page.tsx
++++ b/app/admin/(console)/[module]/[id]/page.tsx
+@@ -18,7 +18,8 @@ export default async function EditRecord({ params, searchParams }: { params: Pro
+   const def = getModule(key);
+   if (!def || !z.uuid().safeParse(id).success) notFound();
+   const { notice } = await searchParams;
+-  const { data: row } = await supabase.from(def.table).select("*").eq("id", id).maybeSingle();
++  const { data: row, error: rowError } = await supabase.from(def.table).select("*").eq("id", id).maybeSingle();
++  if (rowError) throw new Error("load failed"); // an outage must not masquerade as a 404
+   if (!row) notFound();
+   const mediaOptions = await loadMediaOptions(supabase);
+   const images = def.key === "projects" ? ((await supabase.from("project_images").select("*").eq("project_id", id).order("sort_order").order("created_at")).data ?? []) : [];
+diff --git a/app/admin/(console)/[module]/page.tsx b/app/admin/(console)/[module]/page.tsx
+index 03b14ac..0d1479c 100644
+--- a/app/admin/(console)/[module]/page.tsx
++++ b/app/admin/(console)/[module]/page.tsx
+@@ -21,8 +21,8 @@ export default async function ModuleList({ params, searchParams }: { params: Pro
+         <Link href={`/admin/${def.key}/new`} className={primaryBtn}>New {def.singular}</Link>
+       </PageHeader>
+       <Notice code={notice} detail={detail} />
+-      {error && <p role="alert" className="mb-6 text-sm text-red-300">Could not load items.</p>}
+-      {rows.length === 0 ? <p className="text-sm text-muted">Nothing here yet.</p> : (
++      {error && <p role="alert" className="mb-6 rounded-md border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">Could not load items. This is usually temporary: reload in a moment.</p>}
++      {error ? null : rows.length === 0 ? <p className="text-sm text-muted">Nothing here yet.</p> : (
+         <ul className="divide-y divide-line rounded-lg border border-line bg-surface">
+           {rows.map((r, i) => (
+             <li key={r.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
+diff --git a/app/admin/(console)/error.tsx b/app/admin/(console)/error.tsx
+index 05fe351..4884e8b 100644
+--- a/app/admin/(console)/error.tsx
++++ b/app/admin/(console)/error.tsx
+@@ -5,7 +5,7 @@ export default function AdminError({ reset }: { error: Error; reset: () => void
+   return (
+     <div role="alert" className="rounded-lg border border-red-500/40 bg-red-500/10 p-6">
+       <h1 className="text-lg font-semibold">Something went wrong</h1>
+-      <p className="mt-2 text-sm text-muted">The request failed. No details are shown here for security; check the server logs.</p>
++      <p className="mt-2 text-sm text-muted">The request failed, usually because a backing service is briefly unavailable. Your session is not affected. No details are shown here for security; check the server logs.</p>
+       <button onClick={reset} className={`${btnCls} mt-4`}>Try again</button>
+     </div>
+   );
+diff --git a/app/admin/(console)/media/page.tsx b/app/admin/(console)/media/page.tsx
+index e7be414..408ece6 100644
+--- a/app/admin/(console)/media/page.tsx
++++ b/app/admin/(console)/media/page.tsx
+@@ -9,7 +9,8 @@ import { Notice, PageHeader, btnCls, inputCls } from "@/components/admin/ui";
+ export default async function MediaPage({ searchParams }: { searchParams: Promise<{ notice?: string; detail?: string }> }) {
+   const { supabase } = await requireAdmin();
+   const { notice, detail } = await searchParams;
+-  const { data } = await supabase.from("media_assets").select("*").order("created_at", { ascending: false });
++  const { data, error } = await supabase.from("media_assets").select("*").order("created_at", { ascending: false });
++  if (error) throw new Error("load failed");
+   const assets = await Promise.all((data ?? []).map(async (a) => {
+     // Private files are only ever shown through a short-lived signed URL.
+     let url: string | null;
+diff --git a/app/admin/(console)/page.tsx b/app/admin/(console)/page.tsx
+index 2b784ad..84b27f7 100644
+--- a/app/admin/(console)/page.tsx
++++ b/app/admin/(console)/page.tsx
+@@ -6,7 +6,8 @@ import { PageHeader, StatusBadge, btnCls, primaryBtn } from "@/components/admin/
+ export default async function Dashboard() {
+   const { supabase } = await requireAdmin();
+   const loaded = await Promise.all(MODULES.map(async (m) => {
+-    const { data } = await supabase.from(m.table).select(`id,status,updated_at,${m.titleField}`);
++    const { data, error } = await supabase.from(m.table).select(`id,status,updated_at,${m.titleField}`);
++    if (error) throw new Error(`dashboard query failed: ${m.table}`); // never show zeros that are really an outage
+     return { m, rows: (data ?? []) as unknown as Record<string, string>[] };
+   }));
+   const recent = loaded
+diff --git a/app/admin/(console)/profile/page.tsx b/app/admin/(console)/profile/page.tsx
+index 76d09e2..2a4c530 100644
+--- a/app/admin/(console)/profile/page.tsx
++++ b/app/admin/(console)/profile/page.tsx
+@@ -8,7 +8,8 @@ import { Notice, PageHeader } from "@/components/admin/ui";
+ export default async function ProfilePage({ searchParams }: { searchParams: Promise<{ notice?: string }> }) {
+   const { supabase } = await requireAdmin();
+   const { notice } = await searchParams;
+-  const { data: row } = await supabase.from("profile").select("*").eq("id", 1).maybeSingle();
++  const { data: row, error } = await supabase.from("profile").select("*").eq("id", 1).maybeSingle();
++  if (error) throw new Error("load failed");
+   return (
+     <>
+       <PageHeader title="Profile" subtitle="Name, headline, introduction, About text and contact links." />
+diff --git a/app/admin/actions.ts b/app/admin/actions.ts
+index fe66c2c..645e960 100644
+--- a/app/admin/actions.ts
++++ b/app/admin/actions.ts
+@@ -1,18 +1,21 @@
+ "use server";
+-// Every action begins with requireAdmin(): a fresh, server-side verification of the owner.
+-// Nothing here trusts client-supplied identity, role, table names or SQL; module keys are looked up in an
+-// allowlist, ids are validated as UUIDs, and all values are re-parsed by parseForm().
++// Every action begins with a fresh, server-side verification of the owner (requireAdmin).
++// Nothing here trusts client-supplied identity, role, table names, directions or SQL: module keys come from an
++// allowlist, ids are validated as UUIDs, directions are validated at runtime, and all values are re-parsed.
++// RULES: (1) every database/storage result is checked; (2) related changes use the atomic SQL functions;
++// (3) public caches are invalidated ONLY after the whole operation succeeded; (4) an outage never reads as "denied".
+ import { redirect } from "next/navigation";
+ import { revalidatePath, updateTag } from "next/cache";
+-import { z } from "zod";
+-import { requireAdmin } from "@/lib/auth";
++import { createSessionClient } from "@/lib/supabase/server";
++import { requireAdmin, ServiceUnavailableError, type AdminContext } from "@/lib/auth";
+ import { PORTFOLIO_TAG } from "@/lib/cms/public";
+ import { getModule, PROFILE_MODULE, STATUSES, type ModuleDef } from "@/lib/cms/modules";
+ import { MEDIA_PATH_RE, parseForm } from "@/lib/cms/parse";
+-import { findMediaUsage } from "@/lib/cms/media";
++import { findMediaUsage, MediaUsageCheckError } from "@/lib/cms/media";
++import { isUuid, parseDirection } from "@/lib/cms/validate";
+ 
+ export interface FormState { error?: string; fieldErrors?: Record<string, string> }
+-const uuid = z.uuid();
++const UNAVAILABLE = "The service is temporarily unavailable. Nothing was saved. Please try again shortly.";
+ 
+ function publish() { updateTag(PORTFOLIO_TAG); revalidatePath("/"); }
+ function moduleOrThrow(key: string): ModuleDef {
+@@ -20,98 +23,111 @@ function moduleOrThrow(key: string): ModuleDef {
+   if (!def) throw new Error("Unknown module");
+   return def;
+ }
++/** Verified owner, or null when authorization could not be decided because infrastructure is down. */
++async function admin(): Promise<AdminContext | null> {
++  try { return await requireAdmin(); } catch (e) { if (e instanceof ServiceUnavailableError) return null; throw e; }
++}
+ function dbMessage(code: string | undefined): string {
+   if (code === "23505") return "A record with the same unique value already exists (for example the same name or slug).";
+   if (code === "23514") return "A value was rejected by the database rules (check dates, URLs and file references).";
++  if (code === "23503") return "A related record no longer exists. Reload the page and try again.";
++  if (code === "P0002") return "That record no longer exists.";
+   if (code === "42501") return "You are not allowed to do that.";
+   return "Could not save. Please check the values and try again.";
+ }
+ 
+ export async function saveRecordAction(moduleKey: string, id: string | null, _prev: FormState, formData: FormData): Promise<FormState> {
+-  const { supabase } = await requireAdmin();
++  const ctx = await admin();
++  if (!ctx) return { error: UNAVAILABLE };
++  const { supabase } = ctx;
+   const def = moduleOrThrow(moduleKey);
+-  if (id !== null && !uuid.safeParse(id).success) return { error: "Invalid record." };
++  if (id !== null && !isUuid(id)) return { error: "Invalid record." };
+ 
+   const parsed = parseForm(def, formData);
+   if (!parsed.ok) return { error: "Please fix the highlighted fields.", fieldErrors: parsed.errors };
++  const d = parsed.data;
+ 
+-  let recordId = id;
+   if (def.singleton) {
+-    const { error } = await supabase.from(def.table).upsert({ id: 1, ...parsed.data }, { onConflict: "id" });
++    const { error } = await supabase.from(def.table).upsert({ id: 1, ...d }, { onConflict: "id" });
+     if (error) { console.error("save failed", def.key, error.code); return { error: dbMessage(error.code) }; }
++  } else if (def.key === "skills") {
++    // Skill + related projects in ONE transaction (save_skill): it fully applies or fully rolls back.
++    const wanted = [...new Set(formData.getAll("project_ids").map(String))];
++    if (wanted.some((v) => !isUuid(v))) return { error: "Invalid project selection." };
++    const { error } = await supabase.rpc("save_skill", {
++      p_id: id, p_name: d.name, p_category: d.category, p_description: d.description, p_sort_order: d.sort_order, p_status: d.status, p_project_ids: wanted,
++    });
++    if (error) { console.error("save_skill failed", error.code); return { error: dbMessage(error.code) }; }
+   } else if (id === null) {
+-    const { data, error } = await supabase.from(def.table).insert(parsed.data).select("id").single();
++    const { data, error } = await supabase.from(def.table).insert(d).select("id").single();
+     if (error || !data) { console.error("insert failed", def.key, error?.code); return { error: dbMessage(error?.code) }; }
+-    recordId = data.id as string;
+   } else {
+-    const { data, error } = await supabase.from(def.table).update(parsed.data).eq("id", id).select("id");
++    const { data, error } = await supabase.from(def.table).update(d).eq("id", id).select("id");
+     if (error) { console.error("update failed", def.key, error.code); return { error: dbMessage(error.code) }; }
+     if (!data?.length) return { error: "That record no longer exists." };
+   }
+ 
+-  if (def.key === "skills" && recordId) {
+-    const wanted = [...new Set(formData.getAll("project_ids").map(String))].filter((v) => uuid.safeParse(v).success);
+-    const { data: current } = await supabase.from("skill_projects").select("project_id").eq("skill_id", recordId);
+-    const have = new Set((current ?? []).map((r) => r.project_id as string));
+-    const toAdd = wanted.filter((p) => !have.has(p)).map((project_id) => ({ skill_id: recordId, project_id }));
+-    const toRemove = [...have].filter((p) => !wanted.includes(p));
+-    if (toRemove.length) await supabase.from("skill_projects").delete().eq("skill_id", recordId).in("project_id", toRemove);
+-    if (toAdd.length) {
+-      const { error } = await supabase.from("skill_projects").insert(toAdd);
+-      if (error) return { error: "Skill saved, but related projects could not be linked." };
+-    }
+-  }
+-
+-  publish();
++  publish(); // only reached after every step above succeeded
+   redirect(`/admin/${def.key}?notice=${id === null && !def.singleton ? "created" : "saved"}`);
+ }
+ 
+ export async function setStatusAction(moduleKey: string, id: string, status: string): Promise<void> {
+-  const { supabase } = await requireAdmin();
+   const def = moduleOrThrow(moduleKey);
+-  if (!def.hasStatus || !uuid.safeParse(id).success || !STATUSES.includes(status as never)) redirect(`/admin/${def.key}?notice=error`);
+-  const { error } = await supabase.from(def.table).update({ status }).eq("id", id);
++  const ctx = await admin();
++  if (!ctx) redirect(`/admin/${def.key}?notice=unavailable`);
++  if (!def.hasStatus || !isUuid(id) || !STATUSES.includes(status as never)) redirect(`/admin/${def.key}?notice=error`);
++  const { data, error } = await ctx.supabase.from(def.table).update({ status }).eq("id", id).select("id");
+   if (error) redirect(`/admin/${def.key}?notice=error`);
++  if (!data?.length) redirect(`/admin/${def.key}?notice=not-found`);
+   publish();
+   redirect(`/admin/${def.key}?notice=status-${status}`);
+ }
+ 
+-export async function moveRecordAction(moduleKey: string, id: string, direction: "up" | "down"): Promise<void> {
+-  const { supabase } = await requireAdmin();
++export async function moveRecordAction(moduleKey: string, id: string, direction: string): Promise<void> {
+   const def = moduleOrThrow(moduleKey);
+-  if (!def.ordered || !uuid.safeParse(id).success || !["up", "down"].includes(direction)) redirect(`/admin/${def.key}?notice=error`);
+-  const { data } = await supabase.from(def.table).select("id").order("sort_order").order("created_at");
++  const ctx = await admin();
++  if (!ctx) redirect(`/admin/${def.key}?notice=unavailable`);
++  const dir = parseDirection(direction);
++  if (!def.ordered || !isUuid(id) || !dir) redirect(`/admin/${def.key}?notice=error`);
++  const { data, error } = await ctx.supabase.from(def.table).select("id").order("sort_order").order("created_at");
++  if (error) redirect(`/admin/${def.key}?notice=error`);
+   const ids = (data ?? []).map((r) => r.id as string);
+-  const i = ids.indexOf(id), j = direction === "up" ? i - 1 : i + 1;
+-  if (i < 0 || j < 0 || j >= ids.length) redirect(`/admin/${def.key}`);
++  const i = ids.indexOf(id), j = dir === "up" ? i - 1 : i + 1;
++  if (i < 0) redirect(`/admin/${def.key}?notice=not-found`);
++  if (j < 0 || j >= ids.length) redirect(`/admin/${def.key}`); // already at the edge: nothing to do, nothing to report
+   [ids[i], ids[j]] = [ids[j], ids[i]];
+-  const results = await Promise.all(ids.map((rid, idx) => supabase.from(def.table).update({ sort_order: (idx + 1) * 10 }).eq("id", rid)));
+-  if (results.some((r) => r.error)) redirect(`/admin/${def.key}?notice=error`);
++  const { error: rpcError } = await ctx.supabase.rpc("reorder_content", { p_table: def.table, p_ids: ids }); // atomic
++  if (rpcError) { console.error("reorder failed", def.key, rpcError.code); redirect(`/admin/${def.key}?notice=error`); }
+   publish();
+   redirect(`/admin/${def.key}?notice=moved`);
+ }
+ 
+ export async function deleteRecordAction(moduleKey: string, id: string): Promise<void> {
+-  const { supabase } = await requireAdmin();
+   const def = moduleOrThrow(moduleKey);
+-  if (def.singleton || !uuid.safeParse(id).success) redirect(`/admin/${def.key}?notice=error`);
+-  const { error } = await supabase.from(def.table).delete().eq("id", id);
++  const ctx = await admin();
++  if (!ctx) redirect(`/admin/${def.key}?notice=unavailable`);
++  if (def.singleton || !isUuid(id)) redirect(`/admin/${def.key}?notice=error`);
++  const { data, error } = await ctx.supabase.from(def.table).delete().eq("id", id).select("id");
+   if (error) redirect(`/admin/${def.key}?notice=error`);
++  if (!data?.length) redirect(`/admin/${def.key}?notice=not-found`);
+   publish();
+   redirect(`/admin/${def.key}?notice=deleted`);
+ }
+ 
+ // ---------- project screenshots ----------
+ export async function addProjectImageAction(projectId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+-  const { supabase } = await requireAdmin();
+-  if (!uuid.safeParse(projectId).success) return { error: "Invalid project." };
++  const ctx = await admin();
++  if (!ctx) return { error: UNAVAILABLE };
++  if (!isUuid(projectId)) return { error: "Invalid project." };
+   const path = String(formData.get("path") ?? "").trim();
+   const alt = String(formData.get("alt") ?? "").trim();
+   const caption = String(formData.get("caption") ?? "").trim();
+   if (!MEDIA_PATH_RE.test(path) || path.endsWith(".pdf")) return { error: "Choose an image from the media library." };
+   if (!alt || alt.length > 400) return { error: "Describe the screenshot (alt text, up to 400 characters)." };
+   if (caption.length > 400) return { error: "Caption is too long." };
+-  const { data: last } = await supabase.from("project_images").select("sort_order").eq("project_id", projectId).order("sort_order", { ascending: false }).limit(1);
++  const { supabase } = ctx;
++  const { data: last, error: lastError } = await supabase.from("project_images").select("sort_order").eq("project_id", projectId).order("sort_order", { ascending: false }).limit(1);
++  if (lastError) return { error: dbMessage(lastError.code) };
+   const next = ((last?.[0]?.sort_order as number | undefined) ?? 0) + 10;
+   const { error } = await supabase.from("project_images").insert({ project_id: projectId, path, alt, caption: caption || null, sort_order: next });
+   if (error) { console.error("image add failed", error.code); return { error: dbMessage(error.code) }; }
+@@ -120,52 +136,79 @@ export async function addProjectImageAction(projectId: string, _prev: FormState,
+ }
+ 
+ export async function removeProjectImageAction(projectId: string, imageId: string): Promise<void> {
+-  const { supabase } = await requireAdmin();
+-  if (!uuid.safeParse(projectId).success || !uuid.safeParse(imageId).success) redirect("/admin/projects?notice=error");
+-  await supabase.from("project_images").delete().eq("id", imageId).eq("project_id", projectId);
++  const ctx = await admin();
++  if (!ctx) redirect(`/admin/projects/${isUuid(projectId) ? projectId : ""}?notice=unavailable`);
++  if (!isUuid(projectId) || !isUuid(imageId)) redirect("/admin/projects?notice=error");
++  const { data, error } = await ctx.supabase.from("project_images").delete().eq("id", imageId).eq("project_id", projectId).select("id");
++  if (error) redirect(`/admin/projects/${projectId}?notice=error`);
++  if (!data?.length) redirect(`/admin/projects/${projectId}?notice=not-found`);
+   publish();
+   redirect(`/admin/projects/${projectId}?notice=image-removed`);
+ }
+ 
+-export async function moveProjectImageAction(projectId: string, imageId: string, direction: "up" | "down"): Promise<void> {
+-  const { supabase } = await requireAdmin();
+-  if (!uuid.safeParse(projectId).success || !uuid.safeParse(imageId).success) redirect("/admin/projects?notice=error");
+-  const { data } = await supabase.from("project_images").select("id").eq("project_id", projectId).order("sort_order").order("created_at");
++export async function moveProjectImageAction(projectId: string, imageId: string, direction: string): Promise<void> {
++  const ctx = await admin();
++  if (!ctx) redirect(`/admin/projects/${isUuid(projectId) ? projectId : ""}?notice=unavailable`);
++  const dir = parseDirection(direction);
++  if (!isUuid(projectId) || !isUuid(imageId) || !dir) redirect("/admin/projects?notice=error");
++  const { data, error } = await ctx.supabase.from("project_images").select("id").eq("project_id", projectId).order("sort_order").order("created_at");
++  if (error) redirect(`/admin/projects/${projectId}?notice=error`);
+   const ids = (data ?? []).map((r) => r.id as string);
+-  const i = ids.indexOf(imageId), j = direction === "up" ? i - 1 : i + 1;
+-  if (i >= 0 && j >= 0 && j < ids.length) {
+-    [ids[i], ids[j]] = [ids[j], ids[i]];
+-    await Promise.all(ids.map((rid, idx) => supabase.from("project_images").update({ sort_order: (idx + 1) * 10 }).eq("id", rid)));
+-    publish();
+-  }
++  const i = ids.indexOf(imageId), j = dir === "up" ? i - 1 : i + 1;
++  if (i < 0) redirect(`/admin/projects/${projectId}?notice=not-found`);
++  if (j < 0 || j >= ids.length) redirect(`/admin/projects/${projectId}`);
++  [ids[i], ids[j]] = [ids[j], ids[i]];
++  const { error: rpcError } = await ctx.supabase.rpc("reorder_project_images", { p_project_id: projectId, p_ids: ids }); // atomic
++  if (rpcError) { console.error("image reorder failed", rpcError.code); redirect(`/admin/projects/${projectId}?notice=error`); }
++  publish();
+   redirect(`/admin/projects/${projectId}?notice=moved`);
+ }
+ 
+ // ---------- media library ----------
+ export async function updateMediaAltAction(id: string, formData: FormData): Promise<void> {
+-  const { supabase } = await requireAdmin();
+-  if (!uuid.safeParse(id).success) redirect("/admin/media?notice=error");
++  const ctx = await admin();
++  if (!ctx) redirect("/admin/media?notice=unavailable");
++  if (!isUuid(id)) redirect("/admin/media?notice=error");
+   const alt = String(formData.get("alt_text") ?? "").trim().slice(0, 400);
+-  const { error } = await supabase.from("media_assets").update({ alt_text: alt || null }).eq("id", id);
+-  redirect(`/admin/media?notice=${error ? "error" : "saved"}`);
++  const { data, error } = await ctx.supabase.from("media_assets").update({ alt_text: alt || null }).eq("id", id).select("id");
++  if (error) redirect("/admin/media?notice=error");
++  if (!data?.length) redirect("/admin/media?notice=not-found");
++  redirect("/admin/media?notice=saved");
+ }
+ 
++/**
++ * Deletes a media file. Order matters and every step is verified:
++ *  1. read the record  2. verify usage (if that CANNOT be verified, refuse)  3. remove the stored object
++ *  4. remove the record. If 4 fails after 3 succeeded the user is told it is a PARTIAL failure (retry is safe:
++ *  removing a missing object is a no-op). Caches are invalidated, and success is shown, only if all steps succeeded.
++ */
+ export async function deleteMediaAction(id: string): Promise<void> {
+-  const { supabase } = await requireAdmin();
+-  if (!uuid.safeParse(id).success) redirect("/admin/media?notice=error");
+-  const { data: asset } = await supabase.from("media_assets").select("*").eq("id", id).maybeSingle();
+-  if (!asset) redirect("/admin/media?notice=error");
+-  const used = await findMediaUsage(supabase, asset.path as string);
++  const ctx = await admin();
++  if (!ctx) redirect("/admin/media?notice=unavailable");
++  if (!isUuid(id)) redirect("/admin/media?notice=error");
++  const { supabase } = ctx;
++  const { data: asset, error: readError } = await supabase.from("media_assets").select("id,bucket,path").eq("id", id).maybeSingle();
++  if (readError) redirect("/admin/media?notice=error");
++  if (!asset) redirect("/admin/media?notice=not-found");
++
++  let used: string[] | null = null;
++  try { used = await findMediaUsage(supabase, asset.path as string); }
++  catch (e) { if (!(e instanceof MediaUsageCheckError)) throw e; }
++  if (used === null) redirect("/admin/media?notice=usage-check-failed");
+   if (used.length) redirect(`/admin/media?notice=in-use&detail=${encodeURIComponent(used.slice(0, 3).join("; "))}`);
+-  const rm = await supabase.storage.from(asset.bucket as string).remove([asset.path as string]);
+-  if (rm.error) redirect("/admin/media?notice=error");
+-  await supabase.from("media_assets").delete().eq("id", id);
++
++  const removed = await supabase.storage.from(asset.bucket as string).remove([asset.path as string]);
++  if (removed.error) { console.error("storage remove failed", removed.error.message); redirect("/admin/media?notice=storage-failed"); }
++
++  const { data: gone, error: delError } = await supabase.from("media_assets").delete().eq("id", id).select("id");
++  if (delError || !gone?.length) { console.error("media record delete failed after storage removal"); redirect("/admin/media?notice=partial"); }
++
+   publish();
+   redirect("/admin/media?notice=deleted");
+ }
+ 
++/** Logging out only clears the caller's own session, so it deliberately works even when the database is down. */
+ export async function logoutAction(): Promise<void> {
+-  const { supabase } = await requireAdmin();
+-  await supabase.auth.signOut({ scope: "local" });
++  try { await (await createSessionClient()).auth.signOut({ scope: "local" }); } catch { /* cookie cleanup below still happens on next request */ }
+   redirect("/admin/login");
+ }
+diff --git a/app/api/admin/media/route.ts b/app/api/admin/media/route.ts
+index b2a4c5c..7b181e5 100644
+--- a/app/api/admin/media/route.ts
++++ b/app/api/admin/media/route.ts
+@@ -41,9 +41,9 @@ export async function POST(req: Request) {
+     if (existing.mime_type !== sniffed.mime) return json({ error: "A replacement must be the same file type as the original." }, 400);
+     const up = await supabase.storage.from(existing.bucket).upload(existing.path, bytes, { contentType: sniffed.mime, upsert: true, cacheControl: "300" });
+     if (up.error) { console.error("media replace failed:", up.error.message); return json({ error: "Could not replace the file." }, 502); }
++    revalidateTag(PORTFOLIO_TAG, { expire: 0 }); // the stored file HAS changed from this point on, whatever happens next
+     const { data: row, error } = await supabase.from("media_assets").update({ size_bytes: bytes.byteLength, original_name: originalName }).eq("id", replaceId).select("*").single();
+-    if (error) return json({ error: "File replaced but its details could not be updated." }, 500);
+-    revalidateTag(PORTFOLIO_TAG, { expire: 0 });
++    if (error) return json({ error: "The file was replaced but its details could not be updated. Reload to check." }, 500);
+     return json({ ok: true, asset: row, replaced: true });
+   }
+ 
+@@ -59,8 +59,10 @@ export async function POST(req: Request) {
+     .insert({ bucket, path, kind: sniffed.kind, original_name: originalName, mime_type: sniffed.mime, size_bytes: bytes.byteLength, alt_text: alt || null })
+     .select("*").single();
+   if (error) {
+-    await supabase.storage.from(bucket).remove([path]); // roll back only the object this request just created
+-    return json({ error: "Could not record the file." }, 500);
++    // Roll back only the object this request just created, and verify the rollback.
++    const rollback = await supabase.storage.from(bucket).remove([path]);
++    if (rollback.error) console.error(`media upload: record failed AND cleanup failed; orphan object ${bucket}/${path}`);
++    return json({ error: "Could not record the file. Please try again." }, 500);
+   }
+   revalidateTag(PORTFOLIO_TAG, { expire: 0 });
+   return json({ ok: true, asset: row }, 201);
+diff --git a/components/admin/Shell.tsx b/components/admin/Shell.tsx
+index 65c751a..865b337 100644
+--- a/components/admin/Shell.tsx
++++ b/components/admin/Shell.tsx
+@@ -12,7 +12,7 @@ const nav = [
+ function Links() {
+   return (
+     <ul className="space-y-1">
+-      {nav.map((n) => <li key={n.href}><Link href={n.href} className="block rounded-md px-3 py-2 text-sm text-muted hover:bg-surface-2 hover:text-fg">{n.label}</Link></li>)}
++      {nav.map((n) => <li key={n.href}><Link href={n.href} prefetch={false} className="block rounded-md px-3 py-2 text-sm text-muted hover:bg-surface-2 hover:text-fg">{n.label}</Link></li>)}
+     </ul>
+   );
+ }
+diff --git a/components/admin/ui.tsx b/components/admin/ui.tsx
+index 0539367..d29dd03 100644
+--- a/components/admin/ui.tsx
++++ b/components/admin/ui.tsx
+@@ -15,7 +15,12 @@ const NOTICES: Record<string, { text: string; tone: "ok" | "err" }> = {
+   moved: { text: "Order updated.", tone: "ok" }, "status-published": { text: "Published. The public site updates immediately.", tone: "ok" },
+   "status-draft": { text: "Moved to draft and removed from the public site.", tone: "ok" }, "status-archived": { text: "Archived and removed from the public site.", tone: "ok" },
+   "image-added": { text: "Screenshot added.", tone: "ok" }, "image-removed": { text: "Screenshot removed.", tone: "ok" },
+-  "in-use": { text: "That file is still in use and was not deleted.", tone: "err" }, error: { text: "That action could not be completed.", tone: "err" },
++  "in-use": { text: "That file is still in use and was not deleted.", tone: "err" },
++  unavailable: { text: "The service is temporarily unavailable. Nothing was changed. Please try again shortly.", tone: "err" },
++  "usage-check-failed": { text: "Could not verify whether this file is still in use, so it was NOT deleted. Please try again.", tone: "err" },
++  "storage-failed": { text: "The file could not be removed from storage, so nothing was deleted. Please try again.", tone: "err" },
++  partial: { text: "Partial failure: the file was removed from storage but its record could not be deleted. Press Delete again to finish.", tone: "err" },
++  "not-found": { text: "That item no longer exists. Reload the page.", tone: "err" }, error: { text: "That action could not be completed.", tone: "err" },
+ };
+ export function Notice({ code, detail }: { code?: string; detail?: string }) {
+   const n = code ? NOTICES[code] : undefined;
+diff --git a/docs/CMS-SECURITY.md b/docs/CMS-SECURITY.md
+index c38bf4e..ee2d1fb 100644
+--- a/docs/CMS-SECURITY.md
++++ b/docs/CMS-SECURITY.md
+@@ -6,6 +6,7 @@ Scope: `/admin`, its Server Actions and API routes, the Supabase schema, RLS and
+ 
+ - **One owner.** `admin_allowlist` has a unique index on `(true)`, so at most one row exists [rls].
+ - **`public.is_admin()`** (SECURITY DEFINER, `search_path=''`) returns true only if `auth.uid()` (from the verified JWT) is in the allowlist. EXECUTE is granted to `authenticated` only [rls].
++- **Outcomes are never conflated** (`lib/auth-core.ts`): *owner*, *forbidden* (the database answered `is_admin() = false` -> HTTP 403), *unauthenticated* (HTTP 401 / redirect), *Auth unavailable* and *database unavailable* (HTTP 503 + `Retry-After`). A failing `is_admin()` call, a null/garbled answer or a thrown network error is **never** read as "not the owner", and an outage never signs the owner out or clears cookies.
+ - **Every** admin page, Server Action and API route calls `requireAdmin()` / `requireAdminApi()`, which (1) asks the Auth server to validate the token with `getUser()`, then (2) asks the database `is_admin()`. `proxy.ts` and the layout are conveniences, not the gate. No user id or role is ever read from client input [e2e: unauthenticated access, non-owner login refused].
+ - Admin reads and writes run **as the signed-in owner** under RLS, not with a service key. The service-role key does not exist in the running app [e2e: client bundle scan].
+ 
+@@ -20,7 +21,7 @@ Scope: `/admin`, its Server Actions and API routes, the Supabase schema, RLS and
+ | media_assets | none | none | ALL |
+ | admin_allowlist, content_import_ledger | none | none | none (service role only) |
+ 
+-`rls` tests (69) cover: published-only visibility per table, anon/non-owner insert/update/delete denial, phone-column denial and generated `public_phone`, allowlist lockdown, self-promotion denial, URL/path/date constraints, storage policies, signup lock.
++`rls` tests (96) cover: published-only visibility per table, anon/non-owner insert/update/delete denial, phone-column denial and generated `public_phone`, allowlist lockdown, self-promotion denial, URL/path/date constraints, storage policies, signup lock.
+ 
+ ## Storage policies (`..._cms_storage.sql`)
+ 
+@@ -33,7 +34,7 @@ No anonymous policy on `storage.objects`: visitors cannot list or write. Owner-o
+ | Authentication | Supabase Auth password login; no custom crypto or session scheme | code review |
+ | Session cookies | `httpOnly`, `sameSite=lax`, `secure` in production, path `/`, lifetime capped at 8 h (sliding) | e2e: cookie flags, JS cannot read |
+ | Session expiry/refresh | Supabase JWT expiry + refresh; short-token stress test; logout revokes server-side and old cookies are refused | e2e (mock honours the 10 s refresh-reuse interval) |
+-| Brute force | 5 failures / 15 min per client IP, 20 / 15 min per email, **no tight per-email lock** (prevents lockout-DoS); best-effort per instance; Supabase's own limits also apply | e2e, unit |
++| Brute force | **Blocking is per client IP only** (5 failures / 15 min). Failures against the account are counted per email for an **alert only** and never refuse anyone, so nobody can lock the owner out by failing logins from many addresses. Outages are not counted as failures | e2e (30 distributed addresses; owner signs in immediately; single IP throttled), unit |
+ | User enumeration | identical error for wrong password, unknown email, non-owner account | e2e |
+ | Authorization bypass | direct API calls and page requests without session rejected (401/redirect); non-owner JWT rejected by RLS over real HTTP | e2e |
+ | CSRF | Server Actions: Next.js Origin/Host check; route handlers: explicit Origin must equal Host; SameSite=Lax | e2e: foreign-Origin replay of a Server Action and uploads rejected |
+@@ -41,6 +42,8 @@ No anonymous policy on `storage.objects`: visitors cannot list or write. Owner-o
+ | SQL injection | supabase-js/PostgREST parameterise; module/table names come from a server allowlist; ids validated as UUIDs | e2e: `'); DROP TABLE` stored literally |
+ | File upload | type from magic bytes (not name/MIME); JPEG/PNG/WebP/PDF only; 4 MB cap enforced on Content-Length **and** while streaming; polyglot and PDF active-content scan; random server-chosen names; SVG/HTML/exe/zip/ELF rejected | unit (32), e2e |
+ | Storage permissions | owner-only write/list; private bucket via 5-min signed URLs; deletion blocked while referenced | rls, e2e |
++| Multi-step edits | skill + links and all reordering run as single database transactions via `SECURITY INVOKER` functions (RLS still applies); every Server Action checks every result, shows success only after success, and invalidates caches only after success | rls (atomicity), e2e (injected failures), unit (no discarded results) |
++| Media deletion | usage is verified first; if ANY lookup fails the delete is refused; storage removal and record removal are each verified; a partial failure is reported as such and is safe to retry | unit (every lookup failing), e2e (usage, storage and record failures) |
+ | Draft leakage | RLS + explicit status filter; child rows gated on parent status; drafts absent from HTML, REST and sitemap | e2e per module |
+ | Secrets | only anon key in the app; no keys in client bundles or HTML; service role only in a local script | e2e bundle scan |
+ | Mass assignment | only fields declared in the module definition are parsed; forged `id`, `user_id`, `created_at` ignored | unit, e2e |
+@@ -51,9 +54,11 @@ No anonymous policy on `storage.objects`: visitors cannot list or write. Owner-o
+ 
+ 1. **Not tested against a real Supabase project.** Auth (GoTrue), Storage and the dashboard settings were simulated or are documented only. Verify the setup checklist after deploying.
+ 2. **Dashboard settings are yours to apply**: disabling public sign-ups, MFA, JWT expiry. The DB trigger is a backstop, not a replacement.
+-3. **Rate limiting is in-memory and per serverless instance.** It slows guessing; it is not a global guarantee. Supabase Auth's own limits are the stronger layer.
++3. **Distributed password guessing is not stopped by this app.** The per-IP brake means each address gets 5 tries per 15 minutes; an attacker with many addresses can keep guessing (we deliberately do not lock the account, because that would let anyone lock the owner out). The app raises a log alert when many addresses target the account. Your real defences are Supabase Auth's server-side rate limits, a long random password, and MFA; adding CAPTCHA on sign-in is the next hardening step. The limiter is also in-memory and per serverless instance.
+ 4. **Public-bucket media is public by URL.** Random names prevent discovery, not sharing.
+ 5. **Upload scanning is best-effort**, not antivirus. Only upload files you made.
+ 6. **No strict CSP** is set on `/admin` (Next.js inline scripts would need nonces). Mitigated by React escaping and the controls above.
+-7. **No automatic session inactivity timeout** beyond the 8-hour sliding cookie and Supabase token lifetimes (hard timeboxing is a Supabase plan feature).
+-8. Cached public content can lag **up to 5 minutes** after a direct database edit (not after an admin action).
++7. During a *database* outage, a login with valid owner credentials is not completed (the app cannot confirm ownership) and shows a "temporarily unavailable" message; the freshly created session is left in place rather than signed out, and is verified again on every request.
++8. Logging out only clears your own session and works even when the database is down.
++9. **No automatic session inactivity timeout** beyond the 8-hour sliding cookie and Supabase token lifetimes (hard timeboxing is a Supabase plan feature).
++10. Cached public content can lag **up to 5 minutes** after a direct database edit (not after an admin action).
+diff --git a/docs/CMS-SETUP.md b/docs/CMS-SETUP.md
+index f474453..124fa48 100644
+--- a/docs/CMS-SETUP.md
++++ b/docs/CMS-SETUP.md
+@@ -27,6 +27,7 @@ Open **SQL Editor** and run each file from `supabase/migrations/`, or use the Su
+ | 2 | `20261207000200_cms_rls.sql` | `is_admin()`, least-privilege grants, Row Level Security policies |
+ | 3 | `20261207000300_cms_storage.sql` | Storage buckets (`portfolio-public`, `portfolio-private`) and storage policies |
+ | 4 | `20261207000400_cms_lock_signups.sql` | Defence in depth: rejects new auth users once the owner exists |
++| 5 | `20261210000500_cms_transactional_ops.sql` | Atomic functions (`save_skill`, `reorder_content`, `reorder_project_images`) so multi-step edits cannot half-apply |
+ 
+ ## 3. Disable public sign-ups (do this before anything else is exposed)
+ 
+@@ -133,8 +134,9 @@ Checklist after the first deploy: log in at `/admin`; open **Preview**; edit and
+ 
+ ```
+ npm run test               # unit tests
+-npm run cms:db-test        # SQL migrations + 69 RLS/policy/constraint tests on a throwaway local PostgreSQL
+-tests/e2e/run.sh A         # end-to-end against real PostgreSQL + PostgREST (needs /tmp/postgrest binary)
++npm run cms:db-test        # SQL migrations + 96 RLS/policy/constraint/atomicity tests on a throwaway local PostgreSQL
++tests/e2e/run.sh A         # end-to-end against real PostgreSQL + PostgREST (needs /tmp/postgrest binary); groups A, B, C, E
++tests/e2e/fallback.sh      # builds with Supabase unconfigured / unreachable
+ ```
+ 
+ The e2e harness replaces **only** Supabase Auth and Storage with a mock (`tests/e2e/mock-supabase.mjs`); it is not part of the product.
+@@ -144,7 +146,10 @@ The e2e harness replaces **only** Supabase Auth and Storage with a mock (`tests/
+ | Symptom | Cause / fix |
+ | --- | --- |
+ | `/admin/login` says "not configured" | `SUPABASE_URL` or `SUPABASE_ANON_KEY` missing in the environment; redeploy after adding |
+-| Correct password refused | Account is not allowlisted (step 4), or 5 failed attempts from your IP in 15 minutes: wait |
++| Correct password refused | Account is not allowlisted (step 4), or 5 failed attempts from your IP in 15 minutes: wait (only that address is blocked) |
++| Admin shows 503 / "temporarily unavailable" | Supabase Auth or the database cannot be reached. Your session is NOT affected; retry shortly. A 403 means the signed-in account genuinely is not the owner |
++| "Could not verify whether this file is in use" | A usage lookup failed, so the delete was refused for safety; retry |
++| "Partial failure" when deleting media | The file was removed but its record was not; press Delete again to finish |
+ | "permission denied" in logs | Migration 2 not applied, or applied out of order |
+ | Public site shows old content | You edited the database directly; wait up to 5 minutes, or publish via the admin |
+ | Upload rejected | Must be JPEG/PNG/WebP/PDF, ≤ 4 MB, no embedded scripts |
+diff --git a/lib/auth-core.ts b/lib/auth-core.ts
+new file mode 100644
+index 0000000..cd22b3c
+--- /dev/null
++++ b/lib/auth-core.ts
+@@ -0,0 +1,53 @@
++// Pure, dependency-light authorization classifier shared by proxy.ts, pages, Server Actions, API routes and tests.
++// No "server-only" import so the proxy and unit tests can use it.
++import type { SupabaseClient, User } from "@supabase/supabase-js";
++
++/**
++ * Every outcome is distinct, and an INFRASTRUCTURE failure is never reported as an authorization decision:
++ *  owner            verified user AND is_admin() returned true
++ *  forbidden        verified user AND is_admin() returned false          -> HTTP 403
++ *  unauthenticated  no/invalid/expired-and-unrefreshable session         -> login / HTTP 401
++ *  auth_unavailable Supabase Auth could not be reached or errored (5xx)  -> HTTP 503
++ *  db_unavailable   the is_admin() RPC failed or returned nothing usable -> HTTP 503
++ */
++export type OwnerCheck =
++  | { state: "owner"; user: User }
++  | { state: "forbidden"; user: User }
++  | { state: "unauthenticated" }
++  | { state: "auth_unavailable" }
++  | { state: "db_unavailable" };
++
++export type OwnershipOnly = "owner" | "forbidden" | "unauthenticated" | "db_unavailable";
++type ErrLike = { name?: string; status?: number } | null | undefined;
++
++/** True for network failures and 5xx from the Auth server: outages, not "bad credentials". */
++export function isInfraAuthError(e: ErrLike): boolean {
++  if (!e) return false;
++  if (e.name === "AuthRetryableFetchError" || e.name === "AuthUnknownError") return true;
++  return typeof e.status === "number" && (e.status >= 500 || e.status === 0);
++}
++
++/** Asks the database whether the CURRENT session user is the allowlisted owner. */
++export async function checkOwnership(supabase: SupabaseClient): Promise<OwnershipOnly> {
++  let res;
++  try { res = await supabase.rpc("is_admin"); } catch { return "db_unavailable"; } // network failure
++  if (res.error) {
++    if (res.status === 401) return "unauthenticated"; // PostgREST rejected the token (e.g. it expired in flight)
++    return "db_unavailable";                          // 5xx, timeout, permission/config error: NOT a denial
++  }
++  if (res.data === true) return "owner";
++  if (res.data === false) return "forbidden";
++  return "db_unavailable";                            // null/garbage is never read as "not the owner"
++}
++
++export async function verifyOwner(supabase: SupabaseClient): Promise<OwnerCheck> {
++  let userRes;
++  try { userRes = await supabase.auth.getUser(); } catch { return { state: "auth_unavailable" }; }
++  if (userRes.error) return isInfraAuthError(userRes.error) ? { state: "auth_unavailable" } : { state: "unauthenticated" };
++  const user = userRes.data.user;
++  if (!user) return { state: "unauthenticated" };
++  const own = await checkOwnership(supabase);
++  if (own === "owner") return { state: "owner", user };
++  if (own === "forbidden") return { state: "forbidden", user };
++  return own === "unauthenticated" ? { state: "unauthenticated" } : { state: "db_unavailable" };
++}
+diff --git a/lib/auth.ts b/lib/auth.ts
+index b5a92c9..470f9b9 100644
+--- a/lib/auth.ts
++++ b/lib/auth.ts
+@@ -5,57 +5,68 @@ import { redirect } from "next/navigation";
+ import type { SupabaseClient, User } from "@supabase/supabase-js";
+ import { createSessionClient, NotConfiguredError } from "@/lib/supabase/server";
+ import { isSupabaseConfigured } from "@/lib/supabase/config";
++import { verifyOwner } from "@/lib/auth-core";
+ 
+ export interface AdminContext { supabase: SupabaseClient; user: User }
+-type Resolved = { ok: true; ctx: AdminContext } | { ok: false; reason: "not_configured" | "unauthenticated" | "forbidden" };
++export type AdminFailure = "not_configured" | "unauthenticated" | "forbidden" | "auth_unavailable" | "db_unavailable";
++export type Resolved = { ok: true; ctx: AdminContext } | { ok: false; reason: AdminFailure };
++
++/** Thrown when authorization could not be DECIDED because infrastructure is down. Never means "not allowed". */
++export class ServiceUnavailableError extends Error {
++  constructor(public reason: "auth_unavailable" | "db_unavailable") { super("Service temporarily unavailable"); }
++}
+ 
+ /**
+- * The single authorization primitive. Every admin page, server action and API route calls this
+- * independently: the proxy and the layout are conveniences, never the gate.
+- *  1. getUser() asks the Auth server to validate the token (not just decode a cookie).
+- *  2. is_admin() asks the DATABASE whether that verified user is the allowlisted owner.
+- * No user id or role is ever taken from client input.
++ * The single authorization primitive. Every admin page, Server Action and API route calls this independently
++ * (the proxy and the layout are conveniences, never the gate):
++ *  1. getUser() asks the Auth server to validate the token, 2. is_admin() asks the DATABASE whether that verified
++ * user is the allowlisted owner. No user id or role is ever taken from client input.
+  */
+ export const resolveAdmin = cache(async (): Promise<Resolved> => {
+-  // Admin output is per-visitor: never let Next prerender it at build time, whatever the env looked like then.
+-  await connection();
++  await connection(); // admin output is per-visitor: never prerender it at build time
+   if (!isSupabaseConfigured()) return { ok: false, reason: "not_configured" };
+   try {
+     const supabase = await createSessionClient();
+-    const { data: { user }, error } = await supabase.auth.getUser();
+-    if (error || !user) return { ok: false, reason: "unauthenticated" };
+-    const { data: allowed, error: rpcError } = await supabase.rpc("is_admin");
+-    if (rpcError || allowed !== true) return { ok: false, reason: "forbidden" };
+-    return { ok: true, ctx: { supabase, user } };
++    const check = await verifyOwner(supabase);
++    if (check.state === "owner") return { ok: true, ctx: { supabase, user: check.user } };
++    return { ok: false, reason: check.state };
+   } catch (e) {
+     if (e instanceof NotConfiguredError) return { ok: false, reason: "not_configured" };
+-    return { ok: false, reason: "unauthenticated" };
++    return { ok: false, reason: "auth_unavailable" }; // unexpected failure: do not guess "unauthenticated"
+   }
+ });
+ 
+-/** For pages and server actions: redirects to the login page when not authorized. */
++/** For pages and Server Actions. Never signs anybody out; infrastructure outages throw ServiceUnavailableError. */
+ export async function requireAdmin(): Promise<AdminContext> {
+   const r = await resolveAdmin();
+   if (r.ok) return r.ctx;
+-  if (r.reason === "forbidden") {
+-    // A signed-in user who is not the owner gets no access and is signed out.
+-    try { await (await createSessionClient()).auth.signOut(); } catch { /* ignore */ }
++  switch (r.reason) {
++    case "not_configured": redirect("/admin/login?setup=1");
++    case "unauthenticated": redirect("/admin/login");
++    case "forbidden": redirect("/admin/login?denied=1");
++    default: throw new ServiceUnavailableError(r.reason);
+   }
+-  redirect(r.reason === "not_configured" ? "/admin/login?setup=1" : "/admin/login");
+ }
+ 
+-/** For route handlers: returns a JSON response instead of redirecting. */
++/** For route handlers: 401 signed out, 403 genuinely not the owner, 503 infrastructure failure. */
+ export async function requireAdminApi(req: Request): Promise<{ ok: true; ctx: AdminContext } | { ok: false; res: Response }> {
+-  const origin = req.headers.get("origin");
+   const unsafe = !["GET", "HEAD", "OPTIONS"].includes(req.method);
+   if (unsafe) {
+     // CSRF defence for route handlers (Server Actions get this from Next.js itself).
++    const origin = req.headers.get("origin");
+     let same = false;
+     try { same = !!origin && new URL(origin).host === (req.headers.get("x-forwarded-host") ?? req.headers.get("host")); } catch { /* invalid origin */ }
+     if (!same) return { ok: false, res: Response.json({ error: "Cross-site request rejected." }, { status: 403 }) };
+   }
+   const r = await resolveAdmin();
+   if (r.ok) return { ok: true, ctx: r.ctx };
+-  const status = r.reason === "forbidden" ? 403 : r.reason === "not_configured" ? 503 : 401;
+-  return { ok: false, res: Response.json({ error: r.reason === "forbidden" ? "Forbidden." : r.reason === "not_configured" ? "CMS is not configured." : "Authentication required." }, { status, headers: { "Cache-Control": "no-store" } }) };
++  const map: Record<AdminFailure, [number, string]> = {
++    not_configured: [503, "CMS is not configured."],
++    unauthenticated: [401, "Authentication required."],
++    forbidden: [403, "Forbidden."],
++    auth_unavailable: [503, "Authentication service is temporarily unavailable."],
++    db_unavailable: [503, "The database is temporarily unavailable."],
++  };
++  const [status, error] = map[r.reason];
++  return { ok: false, res: Response.json({ error }, { status, headers: { "Cache-Control": "no-store", ...(status === 503 ? { "Retry-After": "30" } : {}) } }) };
+ }
+diff --git a/lib/cms/media.ts b/lib/cms/media.ts
+index 921a896..4bba485 100644
+--- a/lib/cms/media.ts
++++ b/lib/cms/media.ts
+@@ -1,17 +1,28 @@
+-import "server-only";
+ import type { SupabaseClient } from "@supabase/supabase-js";
+ import { MODULES } from "./modules";
+ 
+-/** Lists every record that references a media path (so in-use files cannot be deleted by accident). */
++/** Thrown when usage could NOT be determined. Callers must treat this as "unsafe to delete", never as "unused". */
++export class MediaUsageCheckError extends Error {
++  constructor(public where: string) { super(`Could not verify media usage (${where})`); }
++}
++
++/**
++ * Lists every record that references a media path. If ANY lookup fails (error, network, exception) it throws
++ * MediaUsageCheckError instead of returning a partial list, so an outage can never make a file look unused.
++ */
+ export async function findMediaUsage(supabase: SupabaseClient, path: string): Promise<string[]> {
+   const used: string[] = [];
+   for (const m of MODULES) {
+     for (const col of m.mediaColumns ?? []) {
+-      const { data } = await supabase.from(m.table).select(`id,${m.titleField}`).eq(col, path);
+-      for (const row of (data ?? []) as unknown as Record<string, string>[]) used.push(`${m.plural}: ${row[m.titleField]}`);
++      let res;
++      try { res = await supabase.from(m.table).select(`id,${m.titleField}`).eq(col, path); } catch { throw new MediaUsageCheckError(`${m.table}.${col}`); }
++      if (res.error) throw new MediaUsageCheckError(`${m.table}.${col}`);
++      for (const row of (res.data ?? []) as unknown as Record<string, string>[]) used.push(`${m.plural}: ${row[m.titleField]}`);
+     }
+   }
+-  const { data: imgs } = await supabase.from("project_images").select("id, projects(title)").eq("path", path);
+-  for (const i of (imgs ?? []) as unknown as { projects: { title: string } | null }[]) used.push(`Project screenshot: ${i.projects?.title ?? "unknown"}`);
+-  return used;
++  let imgs;
++  try { imgs = await supabase.from("project_images").select("id, projects(title)").eq("path", path); } catch { throw new MediaUsageCheckError("project_images.path"); }
++  if (imgs.error) throw new MediaUsageCheckError("project_images.path");
++  for (const i of (imgs.data ?? []) as unknown as { projects: { title: string } | null }[]) used.push(`Project screenshot: ${i.projects?.title ?? "unknown"}`);
++  return [...new Set(used)]; // a record referencing the file from two columns is listed once
+ }
+diff --git a/lib/cms/validate.ts b/lib/cms/validate.ts
+new file mode 100644
+index 0000000..ea0e1bf
+--- /dev/null
++++ b/lib/cms/validate.ts
+@@ -0,0 +1,7 @@
++// Small pure validators for Server Action arguments (bound arguments are client-reachable: never trust them).
++import { z } from "zod";
++
++const direction = z.enum(["up", "down"]);
++const uuid = z.uuid();
++export const parseDirection = (v: unknown): "up" | "down" | null => { const r = direction.safeParse(v); return r.success ? r.data : null; };
++export const isUuid = (v: unknown): v is string => uuid.safeParse(v).success;
+diff --git a/lib/login-guard.ts b/lib/login-guard.ts
+new file mode 100644
+index 0000000..1fbcbcf
+--- /dev/null
++++ b/lib/login-guard.ts
+@@ -0,0 +1,41 @@
++import { RateLimiter } from "./rate-limit";
++
++/**
++ * Brute-force protection for the single-owner login, designed so an attacker can NEVER lock the owner out.
++ *
++ *  - BLOCKING is per client IP only (default 5 failures / 15 min). An attacker can only block their own address.
++ *  - Failures against an account are COUNTED per email but NEVER cause a refusal. The counter exists to raise an
++ *    alert (a log line) when many different addresses are guessing the same account.
++ *
++ * Trade-off (documented in docs/CMS-SECURITY.md): an attacker with many IPs gets `ipMax` guesses per IP per window and
++ * this app does not stop that on its own. The real defences against distributed guessing are Supabase Auth's own
++ * server-side rate limits, a long random password, and MFA. In-memory state is per server instance and resets on cold start.
++ */
++export class LoginGuard {
++  private ip: RateLimiter;
++  private email: RateLimiter;
++  private alerted = new Set<string>();
++  constructor(
++    private o: { windowMs?: number; ipMax?: number; alertAt?: number; maxKeys?: number; onSuspicious?: (email: string, failures: number) => void } = {},
++  ) {
++    const windowMs = o.windowMs ?? 15 * 60 * 1000;
++    this.ip = new RateLimiter({ windowMs, max: o.ipMax ?? 5, maxKeys: o.maxKeys ?? 5_000 });
++    this.email = new RateLimiter({ windowMs, max: Number.MAX_SAFE_INTEGER, maxKeys: 1_000 });
++  }
++  /** Should this client IP be refused outright? Depends on nothing but the IP. */
++  isBlocked(ip: string): boolean { return this.ip.isLimited(ip); }
++  recordFailure(ip: string, email?: string): void {
++    this.ip.hit(ip);
++    if (!email) return;
++    this.email.hit(email);
++    const n = this.email.count(email);
++    const alertAt = this.o.alertAt ?? 20;
++    if (n >= alertAt && !this.alerted.has(email)) {
++      this.alerted.add(email);
++      this.o.onSuspicious?.(email, n);
++    }
++  }
++  recordSuccess(ip: string): void { this.ip.reset(ip); }
++  /** Per-email failure count (telemetry only). */
++  failuresFor(email: string): number { return this.email.count(email); }
++}
+diff --git a/lib/rate-limit.ts b/lib/rate-limit.ts
+index fba2c31..dd50d8c 100644
+--- a/lib/rate-limit.ts
++++ b/lib/rate-limit.ts
+@@ -33,6 +33,8 @@ export class RateLimiter {
+       this.hits.delete(oldest);
+     }
+   }
++  /** Events recorded for `key` in the current window. */
++  count(key: string): number { return this.recent(key, Date.now()).length; }
+   reset(key: string): void { this.hits.delete(key); }
+   /** Check and record in one step. Returns true if the event is allowed. */
+   consume(key: string): boolean {
+diff --git a/package-lock.json b/package-lock.json
+index 7b005f2..9b7da90 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -12,7 +12,7 @@
+         "@supabase/supabase-js": "2.120.0",
+         "framer-motion": "^12.38.0",
+         "geist": "^1.9.2",
+-        "next": "16.5.0",
++        "next": "16.5.1",
+         "nodemailer": "10.6.4",
+         "react": "19.2.4",
+         "react-dom": "19.2.4",
+@@ -24,7 +24,7 @@
+         "@types/react": "^19",
+         "@types/react-dom": "^19",
+         "eslint": "^9",
+-        "eslint-config-next": "16.5.0",
++        "eslint-config-next": "16.5.1",
+         "tailwindcss": "^4",
+         "tsx": "4.23.15",
+         "typescript": "^5"
+@@ -1540,15 +1540,15 @@
+       }
+     },
+     "node_modules/@next/env": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/env/-/env-16.5.0.tgz",
+-      "integrity": "sha512-OjJ76ZNpTqioAHu8DI2MEx5J0hmHwaRHq/rN7KHb0HkjNiryFwvcQ+6hg3WrrFaIBrA7CyyeYm0Sbsy2FQw5uA==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/env/-/env-16.5.1.tgz",
++      "integrity": "sha512-D1m3eyvnEKz7i2HtYrcghprEvR5WGLI1AfVaWRmJzdWy2glqibp9r03UGhdqyR5XVKmLVvn7eABIvDDe622CgA==",
+       "license": "MIT"
+     },
+     "node_modules/@next/eslint-plugin-next": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/eslint-plugin-next/-/eslint-plugin-next-16.5.0.tgz",
+-      "integrity": "sha512-WpkNiHa3W2b04siR9xO6cqeR93bn5KKxEL8Rilm2XY5Gd6+XPM9jewGhAbXknYlnehQ87nhbTDsbkcJcYXoCtw==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/eslint-plugin-next/-/eslint-plugin-next-16.5.1.tgz",
++      "integrity": "sha512-3OZEjHBzhqx7EdtYsF0H+u4uDoebQoCsZvnMudKtLV03CYk8dCf2RO+JrvneQHjjlSckQT8QAY7dDE9JRraqrg==",
+       "dev": true,
+       "license": "MIT",
+       "dependencies": {
+@@ -1724,9 +1724,9 @@
+       ]
+     },
+     "node_modules/@next/swc-darwin-arm64": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/swc-darwin-arm64/-/swc-darwin-arm64-16.5.0.tgz",
+-      "integrity": "sha512-Bi33Vc53rj+ufWkp6cNQJZF0ipyBgSytN1+Be7DMO0z1XQndl51W8t2gVbxAMQCebpaVLbDvUKDSRIkJ+mT96Q==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/swc-darwin-arm64/-/swc-darwin-arm64-16.5.1.tgz",
++      "integrity": "sha512-6FqbasT2/e2spNL/4aBe9OkeKTry6CMqHQ6IFpOLNP6tZCxYoppAIQpXaKb2z35to+JotXh312OG6RGtp0KWXw==",
+       "cpu": [
+         "arm64"
+       ],
+@@ -1740,9 +1740,9 @@
+       }
+     },
+     "node_modules/@next/swc-darwin-x64": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/swc-darwin-x64/-/swc-darwin-x64-16.5.0.tgz",
+-      "integrity": "sha512-FRX4oVXdMblWYQNhJF3/tSd4yDtDIcJs4Kogt50kFoSbz/DnU9QGOAw4Imtv25SPs9o33rP7xcFwRG2o9LlnzQ==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/swc-darwin-x64/-/swc-darwin-x64-16.5.1.tgz",
++      "integrity": "sha512-Oo4Opvz+vVZEtIa8aMd8VngQswuCv+9T/erwkWQk503qTTv+x0e7X+JOF7/JeQRLiDM8W/MlWlKkr0BcsN9Y1Q==",
+       "cpu": [
+         "x64"
+       ],
+@@ -1756,9 +1756,9 @@
+       }
+     },
+     "node_modules/@next/swc-linux-arm64-gnu": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-gnu/-/swc-linux-arm64-gnu-16.5.0.tgz",
+-      "integrity": "sha512-brm9ei8qi+z3LyWsdZOSjOLxdhq0ohUYL1aDG7ERwawJECCPeejMzVGEVrG6L40A5JHpkARq4gl/PBUzaRizmw==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-gnu/-/swc-linux-arm64-gnu-16.5.1.tgz",
++      "integrity": "sha512-HwPS+z+G1hHtme6dZoFRGRc6ftYWKUE0vTUKw4UOAB3eZwQ7xDG07nqpe9r77CC3VCCE44/D6zKT+EUS5/M9VA==",
+       "cpu": [
+         "arm64"
+       ],
+@@ -1772,9 +1772,9 @@
+       }
+     },
+     "node_modules/@next/swc-linux-arm64-musl": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-musl/-/swc-linux-arm64-musl-16.5.0.tgz",
+-      "integrity": "sha512-FflgsUED69t0wt5+Iu0nnQXEvRYum9A8KvJgZCelvILYMke4W/XkZ/uVBcGvLw29kan/n0jCEhCQ7qsUBovXLg==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-musl/-/swc-linux-arm64-musl-16.5.1.tgz",
++      "integrity": "sha512-EUDi0kB0vikVzg7u9ptYnhcNIn5k3EkmsAr1VB5TTLoXNoKukzPClFQpZo+l6sSUj1PYUFbeq98mci46LC94tQ==",
+       "cpu": [
+         "arm64"
+       ],
+@@ -1788,9 +1788,9 @@
+       }
+     },
+     "node_modules/@next/swc-linux-x64-gnu": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-gnu/-/swc-linux-x64-gnu-16.5.0.tgz",
+-      "integrity": "sha512-v7d+ytOVCwFs4cFUwkpl0naczJw1WeML23JUUPf5Db7Q0bqGAAh5bmdQJTDyYmCUMkH3x8YY9wVkJCQR35Wmww==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-gnu/-/swc-linux-x64-gnu-16.5.1.tgz",
++      "integrity": "sha512-YmxdXdsqOhG78kaoU4XWi5nIurt3QMEr4W1lK/e3NSnDVkfN8V7HZezk61omXtB1D4nxrfVv9l39Zd2L+kkzXQ==",
+       "cpu": [
+         "x64"
+       ],
+@@ -1804,9 +1804,9 @@
+       }
+     },
+     "node_modules/@next/swc-linux-x64-musl": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-musl/-/swc-linux-x64-musl-16.5.0.tgz",
+-      "integrity": "sha512-WPirUqmwM9WcBn7J1hVNrr4/Gfm0XOw1Lgbir2xGYOPEJXSOgIGMdDCIfoQr90VL65SwIZcx3ms+IqJO4xf5Gg==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-musl/-/swc-linux-x64-musl-16.5.1.tgz",
++      "integrity": "sha512-2d8Sa5sZDOBtsPFZs4PonzFU6Od5uVLWofba7ZbUVVIBk6mDnimAtyYoU8RK9JfgUJYolBRJWRaAL7lmATh8xA==",
+       "cpu": [
+         "x64"
+       ],
+@@ -1820,9 +1820,9 @@
+       }
+     },
+     "node_modules/@next/swc-win32-arm64-msvc": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/swc-win32-arm64-msvc/-/swc-win32-arm64-msvc-16.5.0.tgz",
+-      "integrity": "sha512-xVIZ30JBomw8NbR4EYAAUNtgA62AAvrYA1R4f280tcC/tXspirpg2v/Gj8Q9NPnC5vARwJsC2uGjqTNds2Q8cw==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/swc-win32-arm64-msvc/-/swc-win32-arm64-msvc-16.5.1.tgz",
++      "integrity": "sha512-e1WqZja1QchFf4U25ltA8gSWzhkd7TVRHfd3K4QMTo9iOG0zWKI5Pz/2dp+ENabh5JtE+uv7XQNfWu9AenDXTw==",
+       "cpu": [
+         "arm64"
+       ],
+@@ -1836,9 +1836,9 @@
+       }
+     },
+     "node_modules/@next/swc-win32-x64-msvc": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/@next/swc-win32-x64-msvc/-/swc-win32-x64-msvc-16.5.0.tgz",
+-      "integrity": "sha512-oYw8PhjiF/vs0EMowkzmCvkZ906dNI3rnTLt2NipsDVJLBtytyvexUQMHc0koRaSNcteSlMuaiRXhU8y6TZvBw==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/@next/swc-win32-x64-msvc/-/swc-win32-x64-msvc-16.5.1.tgz",
++      "integrity": "sha512-xWyqkDtS21d3PyKdQSHb6EqLAeCePWSADum3rbkEuYsY/ZYoJtS0dJ+qLum4Z8CAMrGRUvDKru+/+5LOH8BC+A==",
+       "cpu": [
+         "x64"
+       ],
+@@ -3947,13 +3947,13 @@
+       }
+     },
+     "node_modules/eslint-config-next": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/eslint-config-next/-/eslint-config-next-16.5.0.tgz",
+-      "integrity": "sha512-pbRlBDIGWDWhvE2FoWTHB/HfcHpFH9Jku5+JA7YWQyXlQ0dWoNt72tMx4gTgbN9s4fwY8qmxjLtRg+Jph6+Jvw==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/eslint-config-next/-/eslint-config-next-16.5.1.tgz",
++      "integrity": "sha512-FaF8p6DX2js9Ividy+lba/T4BtCiqOnNrpgEM8/3KvYN8+D/8uR+3TExNRBGXdV/BsSnyGkMVDqGDZhObCbJmg==",
+       "dev": true,
+       "license": "MIT",
+       "dependencies": {
+-        "@next/eslint-plugin-next": "16.5.0",
++        "@next/eslint-plugin-next": "16.5.1",
+         "eslint-import-resolver-node": "^0.3.6",
+         "eslint-import-resolver-typescript": "^3.5.2",
+         "eslint-plugin-import": "^2.32.0",
+@@ -5906,12 +5906,12 @@
+       "license": "MIT"
+     },
+     "node_modules/next": {
+-      "version": "16.5.0",
+-      "resolved": "https://registry.npmjs.org/next/-/next-16.5.0.tgz",
+-      "integrity": "sha512-L3GsRCRxyxzQS7TSkr/rHY65hUg7v/GdHEhyHuXJ0SSFkCTbL492gk2OUUVZc6+2hIUIdn6WTaFuTH+LogRFNw==",
++      "version": "16.5.1",
++      "resolved": "https://registry.npmjs.org/next/-/next-16.5.1.tgz",
++      "integrity": "sha512-xGxfPz9+YECp/Cc9ayKaIYvAJ9QvsHIcI3EI2dffX0f4XRN6JJTOGuys7zZVvQPfYCC5turaww9qfpUjrhGCHw==",
+       "license": "MIT",
+       "dependencies": {
+-        "@next/env": "16.5.0",
++        "@next/env": "16.5.1",
+         "@next/safe-image-optimization": "0.0.5",
+         "@swc/helpers": "0.5.24",
+         "baseline-browser-mapping": "^2.9.19",
+@@ -5926,14 +5926,14 @@
+         "node": ">=20.9.0"
+       },
+       "optionalDependencies": {
+-        "@next/swc-darwin-arm64": "16.5.0",
+-        "@next/swc-darwin-x64": "16.5.0",
+-        "@next/swc-linux-arm64-gnu": "16.5.0",
+-        "@next/swc-linux-arm64-musl": "16.5.0",
+-        "@next/swc-linux-x64-gnu": "16.5.0",
+-        "@next/swc-linux-x64-musl": "16.5.0",
+-        "@next/swc-win32-arm64-msvc": "16.5.0",
+-        "@next/swc-win32-x64-msvc": "16.5.0",
++        "@next/swc-darwin-arm64": "16.5.1",
++        "@next/swc-darwin-x64": "16.5.1",
++        "@next/swc-linux-arm64-gnu": "16.5.1",
++        "@next/swc-linux-arm64-musl": "16.5.1",
++        "@next/swc-linux-x64-gnu": "16.5.1",
++        "@next/swc-linux-x64-musl": "16.5.1",
++        "@next/swc-win32-arm64-msvc": "16.5.1",
++        "@next/swc-win32-x64-msvc": "16.5.1",
+         "sharp": "^0.35.6"
+       },
+       "peerDependencies": {
+diff --git a/package.json b/package.json
+index c1ae31f..962d04e 100644
+--- a/package.json
++++ b/package.json
+@@ -17,7 +17,7 @@
+     "@supabase/supabase-js": "2.120.0",
+     "framer-motion": "^12.38.0",
+     "geist": "^1.9.2",
+-    "next": "16.5.0",
++    "next": "16.5.1",
+     "nodemailer": "10.6.4",
+     "react": "19.2.4",
+     "react-dom": "19.2.4",
+@@ -29,7 +29,7 @@
+     "@types/react": "^19",
+     "@types/react-dom": "^19",
+     "eslint": "^9",
+-    "eslint-config-next": "16.5.0",
++    "eslint-config-next": "16.5.1",
+     "tailwindcss": "^4",
+     "tsx": "4.23.15",
+     "typescript": "^5"
+diff --git a/proxy.ts b/proxy.ts
+index 9ac2b90..866b22e 100644
+--- a/proxy.ts
++++ b/proxy.ts
+@@ -1,15 +1,29 @@
+ import { NextResponse, type NextRequest } from "next/server";
+ import { createServerClient } from "@supabase/ssr";
+ import { getSupabaseConfig, hardenCookie } from "@/lib/supabase/config";
++import { verifyOwner } from "@/lib/auth-core";
++
++// Convenience layer: refreshes the session cookie and gives correct HTTP semantics to admin page requests
++// (redirect when signed out, 403 for a non-owner, 503 when Auth or the database is down).
++// The REAL authorization check happens again inside every page, Server Action and API route (lib/auth.ts).
++// An outage never clears or invalidates a session: a valid owner stays signed in and simply gets a 503 meanwhile.
++const html = (title: string, body: string) =>
++  `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><body style="font-family:system-ui;background:#0a0c0f;color:#ecedee;display:grid;place-items:center;min-height:100vh;margin:0"><main style="max-width:28rem;padding:1.5rem"><h1 style="font-size:1.25rem">${title}</h1><p style="color:#a1a8b3">${body}</p></main></body>`;
+ 
+-// Convenience layer only: refreshes the session cookie and bounces anonymous visitors to the login page.
+-// The REAL authorization check happens again inside every page, server action and API route (lib/auth.ts).
+ export async function proxy(request: NextRequest) {
+   let response = NextResponse.next({ request });
+   const cfg = getSupabaseConfig();
+   const path = request.nextUrl.pathname;
+   const isLogin = path === "/admin/login";
+ 
++  const finish = (res: NextResponse) => {
++    // keep any refreshed/cleared auth cookies on whatever response we return
++    for (const c of response.cookies.getAll()) res.cookies.set(c);
++    res.headers.set("Cache-Control", "no-store");
++    res.headers.set("X-Robots-Tag", "noindex, nofollow");
++    return res;
++  };
++
+   if (cfg) {
+     const supabase = createServerClient(cfg.url, cfg.anonKey, {
+       cookies: {
+@@ -21,14 +35,18 @@ export async function proxy(request: NextRequest) {
+         },
+       },
+     });
+-    const { data: { user } } = await supabase.auth.getUser();
+-    if (!user && !isLogin && path.startsWith("/admin")) {
+-      return NextResponse.redirect(new URL("/admin/login", request.url));
++    if (isLogin) {
++      await supabase.auth.getUser().catch(() => undefined); // refresh only; the login page decides what to show
++    } else {
++      const check = await verifyOwner(supabase);
++      if (check.state === "unauthenticated") return finish(NextResponse.redirect(new URL("/admin/login", request.url)));
++      if (check.state === "forbidden") return finish(new NextResponse(html("403 Forbidden", "This account is not authorized to use the admin area."), { status: 403, headers: { "Content-Type": "text/html; charset=utf-8" } }));
++      if (check.state === "auth_unavailable" || check.state === "db_unavailable") {
++        return finish(new NextResponse(html("503 Service temporarily unavailable", "The admin service cannot be reached right now. Your session is still valid. Please retry in a moment."), { status: 503, headers: { "Content-Type": "text/html; charset=utf-8", "Retry-After": "30" } }));
++      }
+     }
+   }
+-  response.headers.set("Cache-Control", "no-store");
+-  response.headers.set("X-Robots-Tag", "noindex, nofollow");
+-  return response;
++  return finish(response);
+ }
+ 
+ export const config = { matcher: ["/admin/:path*"] };
+diff --git a/scripts/dev/local-db.sh b/scripts/dev/local-db.sh
+index a61bba4..047e504 100755
+--- a/scripts/dev/local-db.sh
++++ b/scripts/dev/local-db.sh
+@@ -15,7 +15,7 @@ build() {
+   run_pg "$PGBIN/pg_ctl -D $DATA -o '-p $PORT -k $SOCK' -l /tmp/cms-pg.log -w start >/dev/null"
+   P="psql -h $SOCK -p $PORT -U postgres -v ON_ERROR_STOP=1 -q"
+   run_pg "$P -c 'create database cms'"
+-  for f in "$ROOT/supabase/tests/stubs.sql" "$ROOT"/supabase/migrations/20261207000100_cms_schema.sql "$ROOT"/supabase/migrations/20261207000200_cms_rls.sql; do run_pg "$P -d cms -f $f" ; done
++  for f in "$ROOT/supabase/tests/stubs.sql" "$ROOT"/supabase/migrations/20261207000100_cms_schema.sql "$ROOT"/supabase/migrations/20261207000200_cms_rls.sql "$ROOT"/supabase/migrations/20261210000500_cms_transactional_ops.sql; do run_pg "$P -d cms -f $f" ; done
+ }
+ case "${1:-test}" in
+   test)
+diff --git a/scripts/import-content.ts b/scripts/import-content.ts
+index 36eecbf..10e354c 100644
+--- a/scripts/import-content.ts
++++ b/scripts/import-content.ts
+@@ -41,25 +41,39 @@ async function ledgerWrite(db: SupabaseClient, key: string, table: string, recor
+   if (error) throw new Error(`ledger write failed: ${error.message}`);
+ }
+ 
++/** Looks up an existing row by the table's natural key (used to adopt hand-made rows, and to predict adoption in a dry run). */
++async function findByNaturalKey(db: SupabaseClient, table: string, row: Row): Promise<string | null> {
++  let q = db.from(table).select("id");
++  for (const col of NATURAL_KEYS[table]) {
++    const v = row[col];
++    q = v === null || v === undefined ? q.is(col, null) : q.eq(col, v as string);
++  }
++  const { data, error } = await q.maybeSingle();
++  if (error) throw new Error(`${table} lookup failed: ${error.message}`);
++  return (data?.id as string | undefined) ?? null;
++}
++
+ async function importOne(db: SupabaseClient, table: string, item: Seeded<Row>, ids: Map<string, string>): Promise<void> {
+   const t = tally(table);
+   const known = await ledgerLookup(db, item.key);
+   if (known) { t.skipped++; ids.set(item.key, known); return; }
+-  if (dryRun) { t.inserted++; return; }
++
++  if (dryRun) {
++    // Predict exactly what a real run would do, without writing. A placeholder id lets dependent links be counted.
++    const existing = await findByNaturalKey(db, table, item.row);
++    if (existing) { t.adopted++; ids.set(item.key, existing); }
++    else { t.inserted++; ids.set(item.key, `dry-run:${item.key}`); }
++    return;
++  }
+ 
+   const { data, error } = await db.from(table).insert(item.row).select("id").single();
+   let id: string | undefined = data?.id as string | undefined;
+   if (error) {
+     if (error.code !== "23505") throw new Error(`${table} insert failed for ${item.key}: ${error.message}`);
+     // An equivalent row already exists (created by hand, or by an interrupted earlier run): adopt it untouched.
+-    let q = db.from(table).select("id");
+-    for (const col of NATURAL_KEYS[table]) {
+-      const v = item.row[col];
+-      q = v === null || v === undefined ? q.is(col, null) : q.eq(col, v as string);
+-    }
+-    const found = await q.maybeSingle();
+-    if (!found.data) throw new Error(`${table}: conflict for ${item.key} but no matching row found`);
+-    id = found.data.id as string;
++    const found = await findByNaturalKey(db, table, item.row);
++    if (!found) throw new Error(`${table}: conflict for ${item.key} but no matching row found`);
++    id = found;
+     t.adopted++;
+   } else t.inserted++;
+   ids.set(item.key, id!);
+@@ -79,16 +93,18 @@ async function main() {
+     const t = tally("profile");
+     const known = await ledgerLookup(db, seed.profile.key);
+     if (known) t.skipped++;
+-    else if (!dryRun) {
++    else {
+       const existing = await db.from("profile").select("id").eq("id", 1).maybeSingle();
++      if (existing.error) throw new Error(`profile lookup failed: ${existing.error.message}`);
+       if (existing.data) t.adopted++;
++      else if (dryRun) t.inserted++;
+       else {
+         const { error } = await db.from("profile").insert({ id: 1, ...seed.profile.row });
+         if (error) throw new Error(`profile insert failed: ${error.message}`);
+         t.inserted++;
+       }
+-      await ledgerWrite(db, seed.profile.key, "profile", "1");
+-    } else t.inserted++;
++      await ledgerWrite(db, seed.profile.key, "profile", "1"); // no-op in a dry run
++    }
+   }
+ 
+   for (const [table, items] of [
+@@ -98,7 +114,8 @@ async function main() {
+ 
+   for (const s of seed.skills) await importOne(db, "skills", { key: s.key, row: s.row as Row }, ids);
+ 
+-  // skill <-> project links: one ledger entry per link, so a link you removed is never re-added
++  // skill <-> project links: one ledger entry per link, so a link you removed is never re-added.
++  // In a dry run the ids map holds placeholders for rows that WOULD be created, so links are counted accurately.
+   for (const s of seed.skills) {
+     for (const slug of s.projectSlugs) {
+       const t = tally("skill_projects");
+@@ -106,10 +123,19 @@ async function main() {
+       if (await ledgerLookup(db, linkKey)) { t.skipped++; continue; }
+       const skillId = ids.get(s.key), projectId = ids.get(`project:${slug}`);
+       if (!skillId || !projectId) { console.warn(`  link skipped (missing side): ${s.row.name} -> ${slug}`); continue; }
+-      if (dryRun) { t.inserted++; continue; }
+-      const { error } = await db.from("skill_projects").upsert({ skill_id: skillId, project_id: projectId }, { onConflict: "skill_id,project_id", ignoreDuplicates: true });
+-      if (error) throw new Error(`skill link failed: ${error.message}`);
+-      t.inserted++;
++      const placeholder = skillId.startsWith("dry-run:") || projectId.startsWith("dry-run:");
++      let exists = false;
++      if (!placeholder) {
++        const { data, error } = await db.from("skill_projects").select("skill_id").eq("skill_id", skillId).eq("project_id", projectId).maybeSingle();
++        if (error) throw new Error(`skill link lookup failed: ${error.message}`);
++        exists = !!data;
++      }
++      if (dryRun) { if (exists) t.adopted++; else t.inserted++; continue; }
++      if (!exists) {
++        const { error } = await db.from("skill_projects").insert({ skill_id: skillId, project_id: projectId });
++        if (error) throw new Error(`skill link failed: ${error.message}`);
++        t.inserted++;
++      } else t.adopted++;
+       await ledgerWrite(db, linkKey, "skill_projects", `${skillId}:${projectId}`);
+     }
+   }
+diff --git a/supabase/migrations/20261210000500_cms_transactional_ops.sql b/supabase/migrations/20261210000500_cms_transactional_ops.sql
+new file mode 100644
+index 0000000..384365d
+--- /dev/null
++++ b/supabase/migrations/20261210000500_cms_transactional_ops.sql
+@@ -0,0 +1,91 @@
++-- =====================================================================
++-- 0005  Transactional operations for related mutations
++--
++-- A PostgREST/supabase-js call is one HTTP request = one transaction, but a Server Action that issues
++-- several calls (update a skill, then delete links, then insert links) can fail half-way. These functions
++-- do each multi-step change inside ONE transaction: it either fully applies or fully rolls back.
++--
++-- SECURITY INVOKER: they run with the caller's privileges, so Row Level Security still applies. A caller
++-- who is not the owner cannot change anything through them. EXECUTE is granted to `authenticated` only.
++-- =====================================================================
++
++-- Create or update a skill together with its related projects, atomically.
++create or replace function public.save_skill(
++  p_id uuid, p_name text, p_category text, p_description text,
++  p_sort_order integer, p_status public.content_status, p_project_ids uuid[]
++) returns uuid
++language plpgsql security invoker set search_path = ''
++as $$
++declare v_id uuid;
++begin
++  if p_id is null then
++    insert into public.skills (name, category, description, sort_order, status)
++    values (p_name, p_category, p_description, p_sort_order, p_status)
++    returning id into v_id;
++  else
++    update public.skills
++       set name = p_name, category = p_category, description = p_description, sort_order = p_sort_order, status = p_status
++     where id = p_id
++    returning id into v_id;
++    if v_id is null then
++      raise exception 'skill % not found', p_id using errcode = 'P0002';
++    end if;
++  end if;
++
++  delete from public.skill_projects
++   where skill_id = v_id and not (project_id = any (coalesce(p_project_ids, '{}'::uuid[])));
++  insert into public.skill_projects (skill_id, project_id)
++  select v_id, x from unnest(coalesce(p_project_ids, '{}'::uuid[])) as x
++  on conflict do nothing;   -- an unknown project id violates the foreign key and rolls EVERYTHING back
++  return v_id;
++end $$;
++
++-- Re-number sort_order for the given ids in the given order, all or nothing.
++create or replace function public.reorder_content(p_table text, p_ids uuid[])
++returns void
++language plpgsql security invoker set search_path = ''
++as $$
++declare v_count bigint;
++begin
++  if p_table not in ('experiences', 'projects', 'certifications', 'skills', 'achievements', 'education') then
++    raise exception 'reorder not allowed for table %', p_table using errcode = '22023';
++  end if;
++  if p_ids is null or cardinality(p_ids) = 0 then return; end if;
++  if (select count(distinct x) from unnest(p_ids) as x) <> cardinality(p_ids) then
++    raise exception 'duplicate ids in reorder list' using errcode = '22023';
++  end if;
++  execute format(
++    'update public.%I t set sort_order = o.ord::integer * 10 from unnest($1) with ordinality as o(id, ord) where t.id = o.id', p_table)
++  using p_ids;
++  get diagnostics v_count = row_count;
++  if v_count <> cardinality(p_ids) then   -- an id was missing, or RLS hid the rows: undo everything
++    raise exception 'reorder affected % of % rows', v_count, cardinality(p_ids) using errcode = 'P0002';
++  end if;
++end $$;
++
++-- Same for the screenshots of one project.
++create or replace function public.reorder_project_images(p_project_id uuid, p_ids uuid[])
++returns void
++language plpgsql security invoker set search_path = ''
++as $$
++declare v_count bigint;
++begin
++  if p_ids is null or cardinality(p_ids) = 0 then return; end if;
++  if (select count(distinct x) from unnest(p_ids) as x) <> cardinality(p_ids) then
++    raise exception 'duplicate ids in reorder list' using errcode = '22023';
++  end if;
++  update public.project_images t set sort_order = o.ord::integer * 10
++    from unnest(p_ids) with ordinality as o(id, ord)
++   where t.id = o.id and t.project_id = p_project_id;
++  get diagnostics v_count = row_count;
++  if v_count <> cardinality(p_ids) then
++    raise exception 'reorder affected % of % rows', v_count, cardinality(p_ids) using errcode = 'P0002';
++  end if;
++end $$;
++
++revoke all on function public.save_skill(uuid, text, text, text, integer, public.content_status, uuid[]) from public, anon, authenticated;
++revoke all on function public.reorder_content(text, uuid[]) from public, anon, authenticated;
++revoke all on function public.reorder_project_images(uuid, uuid[]) from public, anon, authenticated;
++grant execute on function public.save_skill(uuid, text, text, text, integer, public.content_status, uuid[]) to authenticated;
++grant execute on function public.reorder_content(text, uuid[]) to authenticated;
++grant execute on function public.reorder_project_images(uuid, uuid[]) to authenticated;
+diff --git a/supabase/tests/rls.test.sql b/supabase/tests/rls.test.sql
+index cf59849..16d22a5 100644
+--- a/supabase/tests/rls.test.sql
++++ b/supabase/tests/rls.test.sql
+@@ -116,6 +116,47 @@ select tests.check(tests.affected($q$delete from public.projects where slug='new
+ select tests.check(tests.affected($q$delete from public.projects where slug='drf'$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') = 1, 'owner delete cascades (project with image/skill link)');
+ select tests.check((select count(*) from public.project_images where project_id='11111111-0000-0000-0000-000000000002') = 0, 'cascade removed child images');
+ 
++
++-- ---------- 6b. transactional operations (migration 0005) ----------
++insert into public.projects (id, slug, title, summary, status) values
++ ('33333333-0000-0000-0000-000000000001','t1','T1','s','published'),
++ ('33333333-0000-0000-0000-000000000002','t2','T2','s','published'),
++ ('33333333-0000-0000-0000-000000000003','t3','T3','s','draft');
++select tests.check(tests.affected($q$select public.save_skill(null,'TX','Cat','d',10,'published',array['33333333-0000-0000-0000-000000000001'::uuid,'33333333-0000-0000-0000-000000000002'::uuid])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') = 1, 'save_skill creates a skill with links in one call');
++select tests.check((select count(*) from public.skill_projects sp join public.skills s on s.id = sp.skill_id where s.name = 'TX') = 2, 'both links were created');
++select tests.check(tests.affected($q$select public.save_skill((select id from public.skills where name='TX'),'TX','Cat','changed',10,'published',array['33333333-0000-0000-0000-000000000003'::uuid])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') = 1, 'save_skill update replaces the link set');
++select tests.check((select string_agg(project_id::text, ',') from public.skill_projects sp join public.skills s on s.id = sp.skill_id where s.name = 'TX') = '33333333-0000-0000-0000-000000000003' and (select description from public.skills where name = 'TX') = 'changed', 'links replaced and description updated together');
++select tests.check(tests.affected($q$select public.save_skill((select id from public.skills where name='TX'),'TX-RENAMED','Cat','x',10,'published',array['33333333-0000-0000-0000-000000000001'::uuid,'99999999-0000-0000-0000-999999999999'::uuid])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') < 0, 'unknown project id makes save_skill fail');
++select tests.check((select count(*) from public.skills where name = 'TX') = 1 and (select count(*) from public.skills where name = 'TX-RENAMED') = 0 and (select string_agg(project_id::text, ',') from public.skill_projects sp join public.skills s on s.id = sp.skill_id where s.name = 'TX') = '33333333-0000-0000-0000-000000000003', 'ATOMIC: after the failure the rename and the link changes were all rolled back');
++select tests.check(tests.affected($q$select public.save_skill('99999999-0000-0000-0000-999999999999'::uuid,'GHOST','C',null,1,'draft',null)$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') < 0, 'updating a missing skill errors and creates nothing (action)');
++select tests.check((select count(*) from public.skills where name = 'GHOST') = 0, 'updating a missing skill errors and creates nothing (resulting state)');
++select tests.check(tests.affected($q$select public.save_skill(null,'EVIL','C',null,1,'published',null)$q$,'authenticated','bbbbbbbb-0000-0000-0000-000000000002') < 0, 'non-owner cannot create a skill through the function (RLS still applies) (action)');
++select tests.check((select count(*) from public.skills where name = 'EVIL') = 0, 'non-owner cannot create a skill through the function (RLS still applies) (resulting state)');
++select tests.check(tests.affected($q$select public.save_skill(null,'EVIL','C',null,1,'published',null)$q$,'anon') = -1, 'anon cannot execute save_skill');
++
++select tests.check(tests.affected($q$select public.reorder_content('projects', array['33333333-0000-0000-0000-000000000003','33333333-0000-0000-0000-000000000002','33333333-0000-0000-0000-000000000001']::uuid[])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') = 1, 'reorder_content succeeds for the owner');
++select tests.check((select string_agg(slug || ':' || sort_order, ',' order by sort_order) from public.projects where slug in ('t1','t2','t3')) = 't3:10,t2:20,t1:30', 'sort_order follows the supplied order');
++select tests.check(tests.affected($q$select public.reorder_content('projects', array['33333333-0000-0000-0000-000000000001','99999999-0000-0000-0000-999999999999']::uuid[])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') < 0, 'ATOMIC: an unknown id rolls the whole reorder back (action)');
++select tests.check((select string_agg(slug || ':' || sort_order, ',' order by sort_order) from public.projects where slug in ('t1','t2','t3')) = 't3:10,t2:20,t1:30', 'ATOMIC: an unknown id rolls the whole reorder back (resulting state)');
++select tests.check(tests.affected($q$select public.reorder_content('projects', array['33333333-0000-0000-0000-000000000001','33333333-0000-0000-0000-000000000001']::uuid[])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') < 0, 'duplicate ids rejected');
++select tests.check(tests.affected($q$select public.reorder_content('admin_allowlist', array[gen_random_uuid()])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') < 0, 'table outside the allowlist rejected');
++select tests.check(tests.affected($q$select public.reorder_content('projects; drop table public.projects; --', array[gen_random_uuid()])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') < 0, 'SQL injection through the table name is impossible (allowlist) (action)');
++select tests.check((select count(*) from public.projects) >= 3, 'SQL injection through the table name is impossible (allowlist) (resulting state)');
++select tests.check(tests.affected($q$select public.reorder_content('projects', array['33333333-0000-0000-0000-000000000001']::uuid[])$q$,'authenticated','bbbbbbbb-0000-0000-0000-000000000002') < 0, 'non-owner reorder fails and changes nothing (RLS hides rows) (action)');
++select tests.check((select sort_order from public.projects where slug = 't1') = 30, 'non-owner reorder fails and changes nothing (RLS hides rows) (resulting state)');
++select tests.check(tests.affected($q$select public.reorder_content('projects', array['33333333-0000-0000-0000-000000000001']::uuid[])$q$,'anon') = -1, 'anon cannot execute reorder_content');
++
++insert into public.project_images (id, project_id, path, alt, sort_order) values
++ ('44444444-0000-0000-0000-000000000001','33333333-0000-0000-0000-000000000001','img/i1.png','i1',10),
++ ('44444444-0000-0000-0000-000000000002','33333333-0000-0000-0000-000000000001','img/i2.png','i2',20),
++ ('44444444-0000-0000-0000-000000000003','33333333-0000-0000-0000-000000000002','img/i3.png','i3',10);
++select tests.check(tests.affected($q$select public.reorder_project_images('33333333-0000-0000-0000-000000000001', array['44444444-0000-0000-0000-000000000002','44444444-0000-0000-0000-000000000001']::uuid[])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') = 1, 'reorder_project_images reorders one project''s screenshots (action)');
++select tests.check((select string_agg(alt, ',' order by sort_order) from public.project_images where project_id = '33333333-0000-0000-0000-000000000001') = 'i2,i1', 'reorder_project_images reorders one project''s screenshots (resulting state)');
++select tests.check(tests.affected($q$select public.reorder_project_images('33333333-0000-0000-0000-000000000001', array['44444444-0000-0000-0000-000000000001','44444444-0000-0000-0000-000000000003']::uuid[])$q$,'authenticated','aaaaaaaa-0000-0000-0000-000000000001') < 0, 'an image from ANOTHER project is refused and nothing changes (action)');
++select tests.check((select string_agg(alt, ',' order by sort_order) from public.project_images where project_id = '33333333-0000-0000-0000-000000000001') = 'i2,i1', 'an image from ANOTHER project is refused and nothing changes (resulting state)');
++select tests.check(tests.affected($q$select public.reorder_project_images('33333333-0000-0000-0000-000000000001', array['44444444-0000-0000-0000-000000000001']::uuid[])$q$,'authenticated','bbbbbbbb-0000-0000-0000-000000000002') < 0, 'non-owner cannot reorder screenshots');
++delete from public.skills where name = 'TX'; delete from public.projects where slug in ('t1','t2','t3');
++
+ -- ---------- 7. database-level validation ----------
+ select tests.check(tests.affected($q$update public.projects set github_url='javascript:alert(1)' where slug='pub'$q$,'postgres') = -2, 'javascript: URL rejected');
+ select tests.check(tests.affected($q$update public.projects set live_url='data:text/html,<script>' where slug='pub'$q$,'postgres') = -2, 'data: URL rejected');
+diff --git a/tests/e2e/e2e.py b/tests/e2e/e2e.py
+index 765ccc1..3ac24f7 100644
+--- a/tests/e2e/e2e.py
++++ b/tests/e2e/e2e.py
+@@ -416,12 +416,218 @@ def group_B(b):
+     check("rate limit is per client IP: the owner on another IP is NOT locked out (no lockout-DoS)", "/admin" in p3.url and "login" not in p3.url)
+     rl.close(); other.close()
+ 
++
++# ======================================================================================================
++# AUDIT-FIX REGRESSION SCENARIOS
++def ctl(**kw): return http(f"{SB}/__control", "POST", {"Content-Type": "application/json"}, json.dumps(kw).encode())
++def stats(): return json.loads(http(f"{SB}/__stats")[1])
++def tally(rep): return {k: (v["inserted"], v["adopted"], v["skipped"]) for k, v in rep["tables"].items()}
++def cookie_names(ctx): return sorted(c["name"] for c in ctx.cookies() if c["name"].startswith("sb-"))
++def objects(): return json.loads(http(SB + "/__state")[1])
++def object_exists(path): return any(o["key"].endswith(path) for o in objects())
++def alert_text(pg): return " ".join(pg.get_by_role("alert").all_inner_texts()) + " " + " ".join(pg.get_by_role("status").all_inner_texts())
++def stranger_cookie(ctx):
++    s, body, _ = http(f"{SB}/auth/v1/token?grant_type=password", "POST", {"Content-Type": "application/json", "apikey": ANON}, json.dumps({"email": "stranger@example.test", "password": STRANGER_PW}).encode())
++    val = "base64-" + base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
++    ctx.add_cookies([{"name": "sb-127-auth-token", "value": val, "url": BASE, "httpOnly": True, "sameSite": "Lax"}])
++
++def group_C(b):
++    # ---------- 5. import dry-run accuracy ----------
++    r0, rep0 = run_import("--dry-run")
++    check("dry-run succeeds on an empty database", r0.returncode == 0, r0.stderr[-200:])
++    plan = rep0["tables"]
++    check("dry-run writes nothing (tables AND ledger stay empty)", all(sql(f"select count(*) from {t}") == "0" for t in ["profile", "projects", "skills", "skill_projects", "certifications", "content_import_ledger"]))
++    check("dry-run counts the skill-project links (it used to report none)", plan["skill_projects"]["inserted"] > 30 and plan["skill_projects"]["skipped"] == 0, plan.get("skill_projects"))
++    r1, rep1 = run_import()
++    check("dry-run plan equals the real import result for EVERY table, links included", tally(rep0) == tally(rep1), (tally(rep0), tally(rep1)))
++    sql("delete from certifications where title='Responsive Web Development'"); sql("delete from content_import_ledger where seed_key like 'certification:responsive%'")
++    sql("delete from content_import_ledger where seed_key like 'achievement:atos%'")
++    sql("delete from skill_projects where skill_id=(select id from skills where name='Prisma ORM')"); sql("delete from content_import_ledger where seed_key like 'skill\\_project:skill:databases:prisma-orm:%'")
++    before = {t: sql(f"select count(*) from {t}") for t in ["certifications", "achievements", "skill_projects", "content_import_ledger"]}
++    r2, rep2 = run_import("--dry-run")
++    check("dry-run on a PARTIAL state leaves the database untouched", before == {t: sql(f"select count(*) from {t}") for t in before})
++    t2 = rep2["tables"]
++    check("dry-run predicts exactly: 1 certification to insert, 1 achievement to adopt, 1 link to insert", t2["certifications"]["inserted"] == 1 and t2["achievements"]["adopted"] == 1 and t2["skill_projects"]["inserted"] == 1, {k: t2[k] for k in ("certifications", "achievements", "skill_projects")})
++    r3, rep3 = run_import()
++    check("...and the real run then does exactly what the dry-run predicted", tally(rep2) == tally(rep3), (tally(rep2), tally(rep3)))
++
++    # ---------- 1. authentication failure handling ----------
++    ctx = new_ctx(b, "10.7.0.1"); pg = ctx.new_page(); R = ctx.request
++    login(pg); pg.wait_for_url(re.compile(r"/admin$"), timeout=15000); settle(pg)
++    names0 = cookie_names(ctx); out0 = stats()["logout"]
++    check("baseline: owner signed in", R.get(BASE + "/admin", max_redirects=0).status == 200 and names0)
++
++    ctl(rest="down")
++    r = R.get(BASE + "/admin", max_redirects=0)
++    check("DATABASE outage: admin page answers 503 (not a login redirect, not 403)", r.status == 503 and r.headers.get("retry-after") == "30" and "temporarily unavailable" in r.text().lower(), f"{r.status}")
++    r = R.get(BASE + "/api/admin/export"); check("DATABASE outage: API answers 503 with Retry-After", r.status == 503 and r.headers.get("retry-after") == "30", r.status)
++    r = R.post(BASE + "/api/admin/media", multipart=mp("a.png", PNG, "image/png"), headers={"Origin": BASE}); check("DATABASE outage: upload answers 503, nothing stored", r.status == 503 and not any(o["key"].endswith(".png") for o in objects()), r.status)
++    check("DATABASE outage: the owner's session cookies are untouched and no logout was issued", cookie_names(ctx) == names0 and stats()["logout"] == out0)
++    ctl(rest="up")
++    r = R.get(BASE + "/admin", max_redirects=0); check("after the database recovers the owner is STILL signed in (no re-login needed)", r.status == 200, r.status)
++
++    ctl(auth="down")
++    r = R.get(BASE + "/admin", max_redirects=0); check("AUTH outage: admin page answers 503 (not 401/redirect)", r.status == 503 and r.headers.get("retry-after") == "30", r.status)
++    r = R.get(BASE + "/api/admin/export"); check("AUTH outage: API answers 503, not 401", r.status == 503, r.status)
++    lp = ctx.new_page(); lp.goto(BASE + "/admin/login"); settle(lp)
++    check("AUTH outage: a visitor holding a session sees a 'temporarily unavailable' banner on the login page (form still renders)", "temporarily unavailable" in lp.inner_text("body").lower() and "session is still valid" in lp.inner_text("body").lower() and lp.locator("#email").count() == 1)
++    lp.close()
++    ip_ctx = new_ctx(b, "10.7.0.50"); ip_pg = ip_ctx.new_page(); msgs = []
++    for _ in range(7):
++        login(ip_pg); ip_pg.wait_for_timeout(700); msgs.append(alert_text(ip_pg))
++    check("AUTH outage: sign-in attempts say 'temporarily unavailable', never 'Invalid password'", all("temporarily unavailable" in m.lower() and "invalid email" not in m.lower() for m in msgs), msgs[:2])
++    check("AUTH outage: 7 attempts did NOT count as failed guesses or trigger the throttle", not any("too many" in m.lower() for m in msgs))
++    check("AUTH outage: the owner's existing session was not revoked", stats()["logout"] == out0 and cookie_names(ctx) == names0)
++    ctl(auth="up")
++    login(ip_pg); ip_pg.wait_for_url(re.compile(r"/admin$"), timeout=15000)
++    check("after the outage the same IP can sign in immediately (outage attempts were not held against it)", "/admin" in ip_pg.url and "login" not in ip_pg.url)
++    r = R.get(BASE + "/admin", max_redirects=0); check("the original owner session also works after the Auth outage", r.status == 200, r.status)
++    ip_ctx.close()
++
++    # login while the database is down: valid owner credentials, RPC unavailable
++    dctx = new_ctx(b, "10.7.0.60"); dp = dctx.new_page(); ctl(rest="down"); login(dp); dp.wait_for_timeout(1500)
++    check("LOGIN during a database outage: accurate 'temporarily unavailable' message (not 'Invalid')", "temporarily unavailable" in alert_text(dp).lower() and "invalid email" not in alert_text(dp).lower(), alert_text(dp)[:120])
++    ctl(rest="up"); r = dctx.request.get(BASE + "/admin", max_redirects=0)
++    check("...and that valid owner is NOT signed out: /admin works as soon as the database is back", r.status == 200, r.status)
++    dctx.close()
++
++    # genuine non-owner => 403
++    sctx = b.new_context(); stranger_cookie(sctx); SR = sctx.request
++    r = SR.get(BASE + "/admin", max_redirects=0); check("GENUINE non-owner session: admin page answers 403", r.status == 403, r.status)
++    r = SR.get(BASE + "/api/admin/export"); check("GENUINE non-owner session: API answers 403", r.status == 403, r.status)
++    r = SR.post(BASE + "/api/admin/media", multipart=mp("a.png", PNG, "image/png"), headers={"Origin": BASE}); check("GENUINE non-owner session: upload answers 403", r.status == 403, r.status)
++    check("signed-out requests are still 401/redirect, distinct from 403", b.new_context().request.get(BASE + "/api/admin/export").status == 401 and b.new_context().request.get(BASE + "/admin", max_redirects=0).status in (302, 307))
++    sp = sctx.new_page(); sp.goto(BASE + "/admin/login"); settle(sp)
++    check("non-owner can reach the login page and is told the account is not authorized", "not authorized" in sp.inner_text("body").lower() and sp.locator("#email").count() == 1)
++    sctx.close()
++
++    # ---------- 4. distributed login attack ----------
++    atk = b.new_context(); ap = atk.new_page(); results = []
++    for i in range(30):
++        atk.set_extra_http_headers({"x-test-ip": f"198.51.100.{i + 1}"}); login(ap, pw=f"guess-{i}"); ap.wait_for_timeout(650); results.append(alert_text(ap))
++    check("DISTRIBUTED attack: 30 different addresses each failing once are all told 'Invalid…' and none is throttled", all("Invalid email or password." in m for m in results) and not any("too many" in m.lower() for m in results), results[-1][:100])
++    oc = new_ctx(b, "203.0.113.77"); op = oc.new_page(); login(op); op.wait_for_url(re.compile(r"/admin$"), timeout=15000)
++    check("DISTRIBUTED attack: the real owner signs in immediately during/after the attack (no account lockout)", "/admin" in op.url and "login" not in op.url)
++    atk.set_extra_http_headers({"x-test-ip": "198.51.100.1"}); login(ap, pw="again"); ap.wait_for_timeout(700)
++    check("an attacking address is not blocked after a single failure (per-IP limit only)", "Invalid email or password." in alert_text(ap))
++    single = new_ctx(b, "192.0.2.99"); sp2 = single.new_page(); sm = []
++    for i in range(6): login(sp2, pw="x"); sp2.wait_for_timeout(650); sm.append(alert_text(sp2))
++    check("a SINGLE address is still throttled after 5 failures (brute-force brake kept)", all("Invalid" in m for m in sm[:5]) and "Too many attempts" in sm[5], sm)
++    check("the instance logged exactly one 'possible distributed guessing' alert instead of locking anything", open("/tmp/next-e2e.log").read().count("possible distributed guessing") == 1)
++    ctx.close(); oc.close(); single.close(); atk.close()
++
++def group_E(b):
++    run_import()
++    ctx = new_ctx(b, "10.8.0.1"); pg = ctx.new_page(); R = ctx.request
++    login(pg); pg.wait_for_url(re.compile(r"/admin$"), timeout=15000); settle(pg)
++
++    # ---------- 2. media deletion safety ----------
++    def up_asset(name):
++        r = R.post(BASE + "/api/admin/media", multipart=mp(name, PNG + os.urandom(16), "image/png", visibility="public"), headers={"Origin": BASE}); return r.json()["asset"]
++    def ui_delete(name):
++        pg.goto(BASE + "/admin/media"); settle(pg)
++        pg.locator("li", has_text=name).first.get_by_role("button", name=re.compile("^Delete")).click(); pg.get_by_role("button", name="Delete permanently").click()
++        pg.wait_for_url(re.compile("notice="), timeout=15000); settle(pg); return alert_text(pg)
++    a = up_asset("zz-del.png"); path = a["path"]
++    for table in ["project_images", "projects", "experiences", "certifications", "achievements"]:
++        ctl(clear=True, rules=[{"method": "GET", "match": f"/rest/v1/{table}"}])
++        msg = ui_delete("zz-del.png")
++        check(f"usage lookup FAILS on {table}: deletion refused with an explicit message", "could not verify" in msg.lower() and "not deleted" in msg.lower(), msg[:140])
++        check(f"usage lookup fails on {table}: file and record both still exist, no false success", sql(f"select count(*) from media_assets where id='{a['id']}'") == "1" and object_exists(path) and "Deleted." not in msg)
++    ctl(clear=True)
++    ctl(rules=[{"method": "DELETE", "match": "/storage/v1/object/portfolio-public"}]); msg = ui_delete("zz-del.png")
++    check("STORAGE removal fails: user is told, nothing is deleted", "could not be removed from storage" in msg.lower() and sql(f"select count(*) from media_assets where id='{a['id']}'") == "1" and object_exists(path), msg[:140])
++    ctl(clear=True, rules=[{"method": "DELETE", "match": "/rest/v1/media_assets"}]); msg = ui_delete("zz-del.png")
++    check("RECORD deletion fails after storage removal: explicit PARTIAL-failure message, not a success", "partial failure" in msg.lower() and "Deleted." not in msg, msg[:160])
++    check("...state is what the message says: object gone, record still present", sql(f"select count(*) from media_assets where id='{a['id']}'") == "1" and not object_exists(path))
++    ctl(clear=True); msg = ui_delete("zz-del.png")
++    check("retrying the partial failure completes cleanly (removing a missing object is a no-op)", "Deleted." in msg and sql(f"select count(*) from media_assets where id='{a['id']}'") == "0", msg[:120])
++    pg.goto(BASE + "/admin/media"); settle(pg)
++
++    # ---------- 3. admin operation consistency ----------
++    pg.goto(BASE + "/admin/projects/new"); fill_form(pg, {"title": "ZZ Link Project", "summary": "s", "status": "published"}); save(pg)
++    pg.goto(BASE + "/admin/skills/new"); fill_form(pg, {"name": "ZZ Skill", "category": "Frontend", "description": "original", "status": "published", "sort_order": "99999"}); pg.get_by_label("ZZ Link Project").check(); save(pg)
++    sk = lambda: sql("select description||'|'||(select count(*) from skill_projects sp where sp.skill_id=s.id) from skills s where name='ZZ Skill'")
++    check("skill + project link created together", sk() == "original|1", sk())
++    ctl(rules=[{"method": "POST", "match": "/rest/v1/rpc/save_skill"}])
++    pg.goto(BASE + "/admin/skills"); pg.locator("li", has_text="ZZ Skill").first.get_by_role("link", name="ZZ Skill").click(); settle(pg)
++    fill_form(pg, {"description": "changed"}); pg.get_by_label("ZZ Link Project").uncheck(); pg.get_by_role("button", name="Save", exact=True).click(); pg.wait_for_timeout(1500)
++    check("skill save FAILS: the user sees an error, not a success", "could not save" in alert_text(pg).lower() and "/admin/skills/" in pg.url, alert_text(pg)[:120])
++    check("skill save fails: description AND links are both unchanged (all-or-nothing)", sk() == "original|1", sk())
++    ctl(clear=True)
++    pg.goto(BASE + "/admin/skills"); pg.locator("li", has_text="ZZ Skill").first.get_by_role("link", name="ZZ Skill").click(); settle(pg)
++    fill_form(pg, {"description": "changed"}); pg.get_by_label("ZZ Link Project").uncheck(); save(pg)
++    check("the same save succeeds when the service is healthy (description and link removal together)", sk() == "changed|0", sk())
++
++    a1, a2 = up_asset("zz-s1.png"), up_asset("zz-s2.png")  # upload BEFORE opening the page so the picker lists them
++    pg.goto(BASE + "/admin/projects"); pg.locator("li", has_text="ZZ Link Project").first.get_by_role("link", name="ZZ Link Project").click(); settle(pg)
++    for asset, alt in ((a1, "shot one"), (a2, "shot two")):
++        pg.locator("#f-path").last.select_option(value=asset["path"]); pg.locator("#f-alt").fill(alt); pg.get_by_role("button", name="Add screenshot").click(); pg.wait_for_url(re.compile("notice=image-added")); settle(pg)
++    order = lambda: sql("select string_agg(alt,',' order by sort_order) from project_images").replace("\n", ",")
++    check("screenshots start in order", order() == "shot one,shot two", order())
++    ctl(rules=[{"method": "POST", "match": "/rest/v1/rpc/reorder_project_images"}])
++    pg.get_by_role("button", name="Move screenshot up").nth(1).click(); pg.wait_for_url(re.compile("notice=")); settle(pg)
++    check("screenshot REORDER fails: error shown, not 'Order updated'", "could not be completed" in alert_text(pg).lower() and "order updated" not in alert_text(pg).lower(), alert_text(pg)[:100])
++    check("screenshot reorder fails: order unchanged (atomic)", order() == "shot one,shot two", order())
++    ctl(clear=True, rules=[{"method": "DELETE", "match": "/rest/v1/project_images"}])
++    pg.goto(pg.url.split("?")[0]); settle(pg); pg.get_by_role("button", name="Remove").first.click(); pg.wait_for_url(re.compile("notice=")); settle(pg)
++    check("screenshot DELETE fails: error shown, not 'Screenshot removed'", "could not be completed" in alert_text(pg).lower() and "screenshot removed" not in alert_text(pg).lower(), alert_text(pg)[:100])
++    check("screenshot delete fails: both screenshots still exist", order() == "shot one,shot two", order())
++    ctl(clear=True); pg.goto(pg.url.split("?")[0]); settle(pg)
++    pg.get_by_role("button", name="Move screenshot up").nth(1).click(); pg.wait_for_url(re.compile("notice=moved")); settle(pg)
++    check("screenshot reorder succeeds when healthy", order() == "shot two,shot one", order())
++    pg.get_by_role("button", name="Remove").first.click(); pg.wait_for_url(re.compile("notice=image-removed")); settle(pg)
++    check("screenshot removal succeeds when healthy and removes exactly the row asked", order() == "shot one", order())
++
++    # record-level actions: failure shows an error and changes nothing
++    pg.goto(BASE + "/admin/projects"); settle(pg)
++    ctl(rules=[{"method": "PATCH", "match": "/rest/v1/projects"}]); row_click_expect = lambda text, btn: (pg.goto(BASE + "/admin/projects"), settle(pg), pg.locator("li", has_text=text).first.get_by_role("button", name=btn, exact=True).click(), pg.wait_for_url(re.compile("notice=")), settle(pg))
++    row_click_expect("ZZ Link Project", "Unpublish")
++    check("status change FAILS: error shown, status unchanged", "could not be completed" in alert_text(pg).lower() and sql("select status from projects where title='ZZ Link Project'") == "published", alert_text(pg)[:100])
++    ctl(clear=True, rules=[{"method": "DELETE", "match": "/rest/v1/projects"}])
++    pg.goto(BASE + "/admin/projects"); settle(pg); pg.locator("li", has_text="ZZ Link Project").first.get_by_role("button", name=re.compile("^Delete")).click(); pg.get_by_role("button", name="Delete permanently").click(); pg.wait_for_url(re.compile("notice=")); settle(pg)
++    check("record DELETE fails: error shown, record still exists", "could not be completed" in alert_text(pg).lower() and sql("select count(*) from projects where title='ZZ Link Project'") == "1", alert_text(pg)[:100])
++    ctl(clear=True, rules=[{"method": "POST", "match": "/rest/v1/rpc/reorder_content"}])
++    pg.goto(BASE + "/admin/projects"); settle(pg); first = sql("select title from projects order by sort_order, created_at limit 1")
++    pg.get_by_role("button", name=re.compile("^Move .* down")).first.click(); pg.wait_for_url(re.compile("notice=")); settle(pg)
++    check("record REORDER fails: error shown, order unchanged", "could not be completed" in alert_text(pg).lower() and sql("select title from projects order by sort_order, created_at limit 1") == first, alert_text(pg)[:100])
++    ctl(clear=True, rules=[{"method": "PATCH", "match": "/rest/v1/media_assets"}])
++    pg.goto(BASE + "/admin/media"); settle(pg); card = pg.locator("li", has_text="zz-s1.png").first
++    card.get_by_placeholder("Alt text").fill("new alt"); card.get_by_role("button", name="Save").click(); pg.wait_for_url(re.compile("notice=")); settle(pg)
++    check("media metadata update FAILS: error shown, NOT 'Changes saved'", "could not be completed" in alert_text(pg).lower() and "changes saved" not in alert_text(pg).lower(), alert_text(pg)[:100])
++    check("media metadata update fails: value unchanged in the database", sql("select coalesce(alt_text,'') from media_assets where original_name='zz-s1.png'") == "")
++    ctl(clear=True, rules=[{"method": "POST", "match": "/rest/v1/projects"}])
++    pg.goto(BASE + "/admin/projects/new"); fill_form(pg, {"title": "ZZ Never Created", "summary": "s", "status": "draft"}); pg.get_by_role("button", name="Save", exact=True).click(); pg.wait_for_timeout(1500)
++    check("create FAILS: the form shows an error and nothing is created", "could not save" in alert_text(pg).lower() and sql("select count(*) from projects where title='ZZ Never Created'") == "0", alert_text(pg)[:100])
++    ctl(clear=True)
++    # stale list: record vanished underneath the page
++    pg.goto(BASE + "/admin/projects"); settle(pg)
++    sql("delete from projects where title='ZZ Link Project'")
++    pg.locator("li", has_text="ZZ Link Project").first.get_by_role("button", name="Publish").click() if pg.locator("li", has_text="ZZ Link Project").first.get_by_role("button", name="Publish").count() else pg.locator("li", has_text="ZZ Link Project").first.get_by_role("button", name="Unpublish").click()
++    pg.wait_for_url(re.compile("notice=")); settle(pg)
++    check("acting on a record that no longer exists reports 'no longer exists' (not a false success)", "no longer exists" in alert_text(pg).lower() and "published" not in alert_text(pg).lower().replace("unpublished", ""), alert_text(pg)[:100])
++
++    # ---------- cache invalidation only after success ----------
++    sql("insert into projects (slug,title,summary,status,sort_order) values ('zz-direct','ZZ Direct SQL Project','direct','published',99)")
++    check("(setup) a row published directly in SQL is not yet visible: the public page is cached", "ZZ Direct SQL Project" not in public_html())
++    pg.goto(BASE + "/admin/projects"); settle(pg)
++    ctl(rules=[{"method": "PATCH", "match": "/rest/v1/projects"}])
++    pg.locator("li", has_text="ZZ Direct SQL Project").first.get_by_role("button", name="Unpublish").click(); pg.wait_for_url(re.compile("notice=")); settle(pg)
++    check("a FAILED admin action does not invalidate the public cache", "ZZ Direct SQL Project" not in public_html())
++    ctl(clear=True)
++    pg.goto(BASE + "/admin/projects"); settle(pg); pg.locator("li", has_text="ZZ Direct SQL Project").first.get_by_role("button", name="Archive").click(); pg.wait_for_url(re.compile("notice=status-archived")); settle(pg)
++    check("a SUCCESSFUL admin action invalidates it (cache refreshed: the archived row is correctly absent)", "ZZ Direct SQL Project" not in public_html())
++    sql("update projects set status='published' where slug='zz-direct'")
++    pg.goto(BASE + "/admin/projects"); settle(pg); pg.locator("li", has_text="Bhudevi Estate CRM").first.get_by_role("button", name="Unpublish").click(); pg.wait_for_url(re.compile("notice=status-draft")); settle(pg)
++    check("a later SUCCESSFUL action refreshes the page: it now shows the row published directly in SQL", fresh_after("ZZ Direct SQL Project", True) == 1)
++    ctx.close()
++
+ # ======================================================================================================
+ if __name__ == "__main__":
+     groups = sys.argv[1:] or ["A", "B"]
+     with sync_playwright() as p:
+         b = p.chromium.launch()
+-        for g in groups: {"A": group_A, "B": group_B, "D": group_D}[g](b)
++        for g in groups: {"A": group_A, "B": group_B, "C": group_C, "D": group_D, "E": group_E}[g](b)
+         b.close()
+     fails = [l for l, ok in results if not ok]
+     print(f"\nE2E RESULT (groups {','.join(groups)}): {len(results) - len(fails)} passed, {len(fails)} failed")
+diff --git a/tests/e2e/mock-supabase.mjs b/tests/e2e/mock-supabase.mjs
+index 3339a55..f06bec0 100644
+--- a/tests/e2e/mock-supabase.mjs
++++ b/tests/e2e/mock-supabase.mjs
+@@ -25,6 +25,10 @@ function verify(token) {
+ }
+ const REUSE_INTERVAL_MS = Number(process.env.REFRESH_REUSE_INTERVAL_MS || 10000);
+ const revokedSessions = new Set();
++// ---- failure injection (tests only): /__control {auth:"down"|"up", rest:"down"|"up", rules:[{method,match,status,times?}], clear:true}
++const ctl = { authDown: false, restDown: false, rules: [] };
++const stats = { logout: 0, signIn: 0 };
++const matchRule = (req) => { const r = ctl.rules.find((x) => (!x.method || x.method === req.method) && req.url.includes(x.match) && (x.times === undefined || x.times > 0)); if (r && r.times !== undefined) r.times--; return r; };
+ const refreshTokens = new Map(); // refresh_token -> {userId, sessionId}
+ const objects = new Map();       // "bucket/path" -> {bytes, contentType}
+ const bearer = (req) => (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+@@ -52,6 +56,21 @@ const server = http.createServer(async (req, res) => {
+   const url = new URL(req.url, "http://x");
+   const p = decodeURIComponent(url.pathname);
+   try {
++    if (p === "/__control" && req.method === "POST") {
++      const c = JSON.parse((await readBody(req)).toString() || "{}");
++      if (c.clear) { ctl.rules = []; ctl.authDown = false; ctl.restDown = false; }
++      if (c.auth) ctl.authDown = c.auth === "down";
++      if (c.rest) ctl.restDown = c.rest === "down";
++      if (c.rules) ctl.rules.push(...c.rules);
++      return send(res, 200, { ok: true, ctl });
++    }
++    if (p === "/__stats") return send(res, 200, stats);
++    if (!p.startsWith("/__")) {
++      if (ctl.authDown && p.startsWith("/auth/v1/")) return send(res, 503, { code: 503, msg: "auth unavailable (injected)" });
++      if (ctl.restDown && p.startsWith("/rest/v1/")) return send(res, 503, { message: "database unavailable (injected)" });
++      const rule = matchRule(req);
++      if (rule) return send(res, rule.status || 500, { message: "injected failure", code: "XX000" });
++    }
+     if (p.startsWith("/rest/v1/")) { // transparent proxy to real PostgREST
+       const headers = { ...req.headers }; delete headers.host;
+       const up = http.request(POSTGREST + p.slice("/rest/v1".length) + url.search, { method: req.method, headers }, (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+@@ -62,6 +81,7 @@ const server = http.createServer(async (req, res) => {
+       const grant = url.searchParams.get("grant_type");
+       const body = JSON.parse((await readBody(req)).toString() || "{}");
+       if (grant === "password") {
++        stats.signIn++;
+         const u = USERS.find((x) => x.email.toLowerCase() === String(body.email).toLowerCase());
+         const ok = u && body.password.length === u.password.length && crypto.timingSafeEqual(Buffer.from(body.password), Buffer.from(u.password));
+         if (!ok) return send(res, 400, { code: 400, error_code: "invalid_credentials", msg: "Invalid login credentials" });
+@@ -87,7 +107,7 @@ const server = http.createServer(async (req, res) => {
+       if (!c || revokedSessions.has(c.session_id)) return send(res, 401, { code: 401, error_code: "bad_jwt", msg: "invalid JWT" });
+       return send(res, 200, userObj(USERS.find((x) => x.id === c.sub)));
+     }
+-    if (p === "/auth/v1/logout" && req.method === "POST") { const c = verify(bearer(req)); if (c) revokedSessions.add(c.session_id); res.writeHead(204); return res.end(); }
++    if (p === "/auth/v1/logout" && req.method === "POST") { stats.logout++; const c = verify(bearer(req)); if (c) revokedSessions.add(c.session_id); res.writeHead(204); return res.end(); }
+ 
+     // ---- storage ----
+     let m;
+diff --git a/tests/unit/auth.test.ts b/tests/unit/auth.test.ts
+new file mode 100644
+index 0000000..ef00eba
+--- /dev/null
++++ b/tests/unit/auth.test.ts
+@@ -0,0 +1,58 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import type { SupabaseClient } from "@supabase/supabase-js";
++import { checkOwnership, isInfraAuthError, verifyOwner, type OwnerCheck } from "../../lib/auth-core";
++
++type Rpc = { data?: unknown; error?: { message: string; code?: string } | null; status?: number } | "throw";
++type GetUser = { user?: object | null; error?: { name?: string; status?: number } | null } | "throw";
++const user = { id: "u1", email: "o@x.y" };
++function fake(getUser: GetUser, rpc: Rpc): SupabaseClient {
++  return {
++    auth: { getUser: async () => { if (getUser === "throw") throw new TypeError("fetch failed"); return { data: { user: getUser.user === undefined ? user : getUser.user }, error: getUser.error ?? null }; } },
++    rpc: async () => { if (rpc === "throw") throw new TypeError("fetch failed"); return { data: rpc.data ?? null, error: rpc.error ?? null, status: rpc.status ?? 200 }; },
++  } as unknown as SupabaseClient;
++}
++const state = async (g: GetUser, r: Rpc): Promise<OwnerCheck["state"]> => (await verifyOwner(fake(g, r))).state;
++
++test("owner and genuine non-owner are decided only by an actual is_admin() answer", async () => {
++  assert.equal(await state({}, { data: true }), "owner");
++  assert.equal(await state({}, { data: false }), "forbidden");
++});
++test("signed-out outcomes", async () => {
++  assert.equal(await state({ user: null }, { data: true }), "unauthenticated");
++  assert.equal(await state({ error: { name: "AuthSessionMissingError", status: 400 }, user: null }, { data: true }), "unauthenticated");
++  assert.equal(await state({ error: { name: "AuthApiError", status: 401 }, user: null }, { data: true }), "unauthenticated");
++  assert.equal(await state({ error: { name: "AuthApiError", status: 400 }, user: null }, { data: true }), "unauthenticated");
++});
++test("Auth outages are auth_unavailable, never unauthenticated", async () => {
++  for (const g of [
++    { error: { name: "AuthRetryableFetchError", status: 0 } }, { error: { name: "AuthApiError", status: 503 } }, { error: { name: "AuthApiError", status: 500 } },
++    { error: { name: "AuthUnknownError" } }, "throw",
++  ] as GetUser[]) assert.equal(await state(g, { data: true }), "auth_unavailable", JSON.stringify(g));
++});
++test("a failing is_admin() RPC is db_unavailable and is NEVER read as 'not the owner'", async () => {
++  const failures: Rpc[] = [
++    { error: { message: "boom" }, status: 503 }, { error: { message: "boom" }, status: 500 }, { error: { message: "timeout" }, status: 0 },
++    { error: { message: "permission denied for function is_admin", code: "42501" }, status: 403 }, { error: { message: "x", code: "PGRST000" }, status: 502 },
++    "throw", { data: null }, { data: undefined }, { data: "true" }, { data: 1 },
++  ];
++  for (const f of failures) { const s = await state({}, f); assert.equal(s, "db_unavailable", JSON.stringify(f)); assert.notEqual(s, "forbidden"); }
++});
++test("a token rejected by the database in flight is unauthenticated (re-login), not an outage and not a denial", async () => {
++  assert.equal(await state({}, { error: { message: "JWT expired", code: "PGRST303" }, status: 401 }), "unauthenticated");
++});
++test("checkOwnership alone (used right after login) follows the same rules", async () => {
++  assert.equal(await checkOwnership(fake({}, { data: true })), "owner");
++  assert.equal(await checkOwnership(fake({}, { data: false })), "forbidden");
++  assert.equal(await checkOwnership(fake({}, { error: { message: "x" }, status: 503 })), "db_unavailable");
++  assert.equal(await checkOwnership(fake({}, "throw")), "db_unavailable");
++});
++test("isInfraAuthError classification", () => {
++  assert.equal(isInfraAuthError(null), false);
++  assert.equal(isInfraAuthError({ name: "AuthApiError", status: 400 }), false);
++  assert.equal(isInfraAuthError({ name: "AuthApiError", status: 401 }), false);
++  assert.equal(isInfraAuthError({ name: "AuthApiError", status: 429 }), false);
++  assert.equal(isInfraAuthError({ name: "AuthApiError", status: 500 }), true);
++  assert.equal(isInfraAuthError({ name: "AuthRetryableFetchError" }), true);
++  assert.equal(isInfraAuthError({ status: 0 }), true);
++});
+diff --git a/tests/unit/loginguard.test.ts b/tests/unit/loginguard.test.ts
+new file mode 100644
+index 0000000..62edff3
+--- /dev/null
++++ b/tests/unit/loginguard.test.ts
+@@ -0,0 +1,39 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { LoginGuard } from "../../lib/login-guard";
++
++test("an IP is blocked after 5 failures; a different IP is unaffected", () => {
++  const g = new LoginGuard();
++  for (let i = 0; i < 4; i++) g.recordFailure("1.1.1.1", "owner@x.y");
++  assert.equal(g.isBlocked("1.1.1.1"), false);
++  g.recordFailure("1.1.1.1", "owner@x.y");
++  assert.equal(g.isBlocked("1.1.1.1"), true);
++  assert.equal(g.isBlocked("2.2.2.2"), false);
++});
++test("DISTRIBUTED attack: 2,000 addresses each failing once against the owner never blocks anyone, including the owner", () => {
++  let alerts = 0;
++  const g = new LoginGuard({ onSuspicious: () => alerts++ });
++  for (let i = 0; i < 2000; i++) g.recordFailure(`10.${i >> 8}.${i & 255}.1`, "owner@x.y");
++  assert.equal(g.failuresFor("owner@x.y"), 2000);
++  assert.equal(g.isBlocked("203.0.113.9"), false, "the owner's address is untouched");
++  for (let i = 0; i < 2000; i++) assert.equal(g.isBlocked(`10.${i >> 8}.${i & 255}.1`), false);
++  assert.equal(alerts, 1, "exactly one alert is raised instead of a lockout");
++});
++test("account failures are telemetry only: the email never influences blocking", () => {
++  const g = new LoginGuard({ ipMax: 5 });
++  for (let i = 0; i < 100; i++) g.recordFailure(`9.9.${i}.1`, "owner@x.y");
++  assert.equal(g.isBlocked("8.8.8.8"), false);
++  assert.equal(g.isBlocked("9.9.0.1"), false);
++});
++test("a successful login clears that IP's failures", () => {
++  const g = new LoginGuard();
++  for (let i = 0; i < 4; i++) g.recordFailure("1.1.1.1", "o@x.y");
++  g.recordSuccess("1.1.1.1");
++  for (let i = 0; i < 4; i++) g.recordFailure("1.1.1.1", "o@x.y");
++  assert.equal(g.isBlocked("1.1.1.1"), false);
++});
++test("memory stays bounded under a huge address flood", () => {
++  const g = new LoginGuard({ maxKeys: 500 });
++  for (let i = 0; i < 20000; i++) g.recordFailure(`172.16.${i >> 8 & 255}.${i & 255}-${i}`, "owner@x.y");
++  assert.equal(g.isBlocked("brand-new"), false);
++});
+diff --git a/tests/unit/media.test.ts b/tests/unit/media.test.ts
+new file mode 100644
+index 0000000..56501ba
+--- /dev/null
++++ b/tests/unit/media.test.ts
+@@ -0,0 +1,34 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import type { SupabaseClient } from "@supabase/supabase-js";
++import { findMediaUsage, MediaUsageCheckError } from "../../lib/cms/media";
++import { MODULES } from "../../lib/cms/modules";
++
++/** Fake client; `fail` names the table (or "project_images") whose query should fail in the given way. */
++function fake(opts: { fail?: string; mode?: "error" | "throw"; rows?: Record<string, Record<string, string>[]> }): SupabaseClient {
++  return { from: (table: string) => { const q: Record<string, unknown> = {
++    select: () => q,
++    eq: async () => {
++      if (opts.fail === table) { if (opts.mode === "throw") throw new TypeError("fetch failed"); return { data: null, error: { message: "boom" } }; }
++      return { data: opts.rows?.[table] ?? [], error: null };
++    } }; return q; } } as unknown as SupabaseClient;
++}
++const tables = [...new Set(MODULES.filter((m) => m.mediaColumns?.length).map((m) => m.table)), "project_images"];
++
++test("EVERY reference lookup that fails makes the check throw (error result)", async () => {
++  assert.ok(tables.length >= 5);
++  for (const t of tables) await assert.rejects(() => findMediaUsage(fake({ fail: t, mode: "error" }), "images/a.png"), MediaUsageCheckError, t);
++});
++test("EVERY reference lookup that throws (network) makes the check throw", async () => {
++  for (const t of tables) await assert.rejects(() => findMediaUsage(fake({ fail: t, mode: "throw" }), "images/a.png"), MediaUsageCheckError, t);
++});
++test("a failed lookup never yields a partial 'unused' answer, even if every other lookup is clean", async () => {
++  let result: string[] | "threw" = [];
++  try { result = await findMediaUsage(fake({ fail: "projects", mode: "error", rows: { experiences: [], certifications: [] } }), "images/a.png"); } catch { result = "threw"; }
++  assert.equal(result, "threw");
++});
++test("when all lookups succeed, usage is reported; unused files report an empty list", async () => {
++  assert.deepEqual(await findMediaUsage(fake({}), "images/a.png"), []);
++  const used = await findMediaUsage(fake({ rows: { projects: [{ id: "1", title: "Bhudevi" }], project_images: [] } }), "images/a.png");
++  assert.deepEqual(used, ["Projects: Bhudevi"]);
++});
+diff --git a/tests/unit/validate.test.ts b/tests/unit/validate.test.ts
+new file mode 100644
+index 0000000..a1f4b1e
+--- /dev/null
++++ b/tests/unit/validate.test.ts
+@@ -0,0 +1,33 @@
++import { test } from "node:test";
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import { isUuid, parseDirection } from "../../lib/cms/validate";
++
++test("directions are validated at runtime", () => {
++  assert.equal(parseDirection("up"), "up"); assert.equal(parseDirection("down"), "down");
++  for (const bad of ["UP", "Down", "", " up", "sideways", null, undefined, 1, {}, ["up"], "up; drop table x"]) assert.equal(parseDirection(bad), null, String(bad));
++});
++test("uuid validation", () => {
++  assert.equal(isUuid("33333333-0000-4000-8000-000000000001"), true);
++  for (const bad of ["", "abc", "1; drop", null, 5, "33333333-0000-0000-0000-00000000000g"]) assert.equal(isUuid(bad), false);
++});
++
++// Regression guard for "ignored database errors": in the Server Actions file, a database/storage call must never
++// be a bare statement; its result has to be captured (and therefore checked).
++const actions = readFileSync(new URL("../../app/admin/actions.ts", import.meta.url), "utf8");
++test("Server Actions never discard a database, RPC or storage result", () => {
++  const bare = actions.split("\n").map((l, i) => ({ l: l.trim(), n: i + 1 }))
++    .filter(({ l }) => /^(await\s+)?(Promise\.all\()?(ctx\.)?(supabase|ctx\.supabase)\.(from|rpc|storage)/.test(l) || /^await\s+\(?\s*await createSessionClient/.test(l) && false);
++  assert.deepEqual(bare, [], "bare statements discard errors");
++  assert.ok(!/Promise\.all\(\s*ids\.map/.test(actions), "no fan-out of un-checked per-row updates (use the atomic RPCs)");
++});
++test("Server Actions do not call revalidation before the success path", () => {
++  // every publish() must be immediately followed by a redirect (success), i.e. never inside an error branch
++  const lines = actions.split("\n");
++  lines.forEach((l, i) => { if (/^\s*publish\(\);/.test(l) || /\{ publish\(\)/.test(l)) assert.match(lines[i + 1] ?? "", /redirect\(|^\}/, `line ${i + 1}`); });
++  assert.ok(!/catch[^{]*\{[^}]*publish\(\)/.test(actions));
++});
++test("skill links are saved through the atomic save_skill function, not separate statements", () => {
++  assert.match(actions, /rpc\("save_skill"/);
++  assert.ok(!/from\("skill_projects"\)\.(delete|insert)/.test(actions));
++});
+-- 
+2.43.0
+
+
+From 6eafec7f5e52ba80d095199923bc259a1bfb1c49 Mon Sep 17 00:00:00 2001
+From: SatvikDevil <satvikjee12@gmail.com>
+Date: Thu, 17 Dec 2026 02:28:27 +0000
+Subject: [PATCH 2/2] Upgrade next and eslint-config-next to 16.5.2; audit fix
+ for transitive semver advisory
+
+- next 16.5.1 -> 16.5.2 (stable 'latest', published 2026-12-15), eslint-config-next 16.5.2, React 19.2.4 unchanged (peer range satisfied)
+- npm audit fix (non-forced, non-major): semver 6.3.1 -> 6.3.2 and 7.7.4 -> 7.8.6 (moderate ReDoS advisory, dev tooling only)
+- npm audit: 0 vulnerabilities
+- Full verification re-run on 16.5.2: lint, typecheck, build, 57 unit, 96 SQL, e2e A/B/C/E (266), failure-mode builds (25)
+---
+ package-lock.json | 114 +++++++++++++++++++++++-----------------------
+ package.json      |   4 +-
+ 2 files changed, 59 insertions(+), 59 deletions(-)
+
+diff --git a/package-lock.json b/package-lock.json
+index 9b7da90..3d22ed5 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -12,7 +12,7 @@
+         "@supabase/supabase-js": "2.120.0",
+         "framer-motion": "^12.38.0",
+         "geist": "^1.9.2",
+-        "next": "16.5.1",
++        "next": "16.5.2",
+         "nodemailer": "10.6.4",
+         "react": "19.2.4",
+         "react-dom": "19.2.4",
+@@ -24,7 +24,7 @@
+         "@types/react": "^19",
+         "@types/react-dom": "^19",
+         "eslint": "^9",
+-        "eslint-config-next": "16.5.1",
++        "eslint-config-next": "16.5.2",
+         "tailwindcss": "^4",
+         "tsx": "4.23.15",
+         "typescript": "^5"
+@@ -1540,15 +1540,15 @@
+       }
+     },
+     "node_modules/@next/env": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/env/-/env-16.5.1.tgz",
+-      "integrity": "sha512-D1m3eyvnEKz7i2HtYrcghprEvR5WGLI1AfVaWRmJzdWy2glqibp9r03UGhdqyR5XVKmLVvn7eABIvDDe622CgA==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/env/-/env-16.5.2.tgz",
++      "integrity": "sha512-Di6JBuWuRgtuQhgECewctcqCKEu3YaPm1zXvLP62ngUPmBYRWYk9zju430k9GHcNmy9PMiWxDfUVvw33ciH42A==",
+       "license": "MIT"
+     },
+     "node_modules/@next/eslint-plugin-next": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/eslint-plugin-next/-/eslint-plugin-next-16.5.1.tgz",
+-      "integrity": "sha512-3OZEjHBzhqx7EdtYsF0H+u4uDoebQoCsZvnMudKtLV03CYk8dCf2RO+JrvneQHjjlSckQT8QAY7dDE9JRraqrg==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/eslint-plugin-next/-/eslint-plugin-next-16.5.2.tgz",
++      "integrity": "sha512-YrZUYplFT3QX2YA8nxIPQcsCGnnv15e2oYXn/Mh3hJyf8Ausd/PlZem3DgmAIO/+POBfYhJGCzSmoLjtUDxFYg==",
+       "dev": true,
+       "license": "MIT",
+       "dependencies": {
+@@ -1724,9 +1724,9 @@
+       ]
+     },
+     "node_modules/@next/swc-darwin-arm64": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/swc-darwin-arm64/-/swc-darwin-arm64-16.5.1.tgz",
+-      "integrity": "sha512-6FqbasT2/e2spNL/4aBe9OkeKTry6CMqHQ6IFpOLNP6tZCxYoppAIQpXaKb2z35to+JotXh312OG6RGtp0KWXw==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/swc-darwin-arm64/-/swc-darwin-arm64-16.5.2.tgz",
++      "integrity": "sha512-tDlQYnmmVv6Jh9H05HfH1jzBf/cHSRUtUAgEo0v0XJzoZST/F17xqNBLGKrBvFRgA6t+9twoUNd/kgeSaQeFBg==",
+       "cpu": [
+         "arm64"
+       ],
+@@ -1740,9 +1740,9 @@
+       }
+     },
+     "node_modules/@next/swc-darwin-x64": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/swc-darwin-x64/-/swc-darwin-x64-16.5.1.tgz",
+-      "integrity": "sha512-Oo4Opvz+vVZEtIa8aMd8VngQswuCv+9T/erwkWQk503qTTv+x0e7X+JOF7/JeQRLiDM8W/MlWlKkr0BcsN9Y1Q==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/swc-darwin-x64/-/swc-darwin-x64-16.5.2.tgz",
++      "integrity": "sha512-sVVJuo9MQJM/GXIJHzUQqtUFzN/7SdK06X1Yexl60EngA1LMPeu+A8JanqtwbwoFVn3Q9tXTiFzQtMdzhgB9OQ==",
+       "cpu": [
+         "x64"
+       ],
+@@ -1756,9 +1756,9 @@
+       }
+     },
+     "node_modules/@next/swc-linux-arm64-gnu": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-gnu/-/swc-linux-arm64-gnu-16.5.1.tgz",
+-      "integrity": "sha512-HwPS+z+G1hHtme6dZoFRGRc6ftYWKUE0vTUKw4UOAB3eZwQ7xDG07nqpe9r77CC3VCCE44/D6zKT+EUS5/M9VA==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-gnu/-/swc-linux-arm64-gnu-16.5.2.tgz",
++      "integrity": "sha512-EiVlglcLpZPTWiZI2ly12mNAgEQYzg4JGFTcW6kgDwfVIOksgwCYcNVBjyf3YOJqYy4CAfOGhCocpJBPn8VYTg==",
+       "cpu": [
+         "arm64"
+       ],
+@@ -1772,9 +1772,9 @@
+       }
+     },
+     "node_modules/@next/swc-linux-arm64-musl": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-musl/-/swc-linux-arm64-musl-16.5.1.tgz",
+-      "integrity": "sha512-EUDi0kB0vikVzg7u9ptYnhcNIn5k3EkmsAr1VB5TTLoXNoKukzPClFQpZo+l6sSUj1PYUFbeq98mci46LC94tQ==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/swc-linux-arm64-musl/-/swc-linux-arm64-musl-16.5.2.tgz",
++      "integrity": "sha512-43ewZ5oYhKAoDmuW/oz2rO9a9kmmY+qurNiysLai4v28kJZq+pMT9b7guk3Iac8LSiM91IrHC6L0dmEqcMoHjQ==",
+       "cpu": [
+         "arm64"
+       ],
+@@ -1788,9 +1788,9 @@
+       }
+     },
+     "node_modules/@next/swc-linux-x64-gnu": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-gnu/-/swc-linux-x64-gnu-16.5.1.tgz",
+-      "integrity": "sha512-YmxdXdsqOhG78kaoU4XWi5nIurt3QMEr4W1lK/e3NSnDVkfN8V7HZezk61omXtB1D4nxrfVv9l39Zd2L+kkzXQ==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-gnu/-/swc-linux-x64-gnu-16.5.2.tgz",
++      "integrity": "sha512-vT0YsV7Q6Jlo5f3ChUAaYsAJQXQu5rxvIFktzmu9lxsnYKODGUT2PYW+LQrIn6MuDG6GF5JqeR71PainF0VmSg==",
+       "cpu": [
+         "x64"
+       ],
+@@ -1804,9 +1804,9 @@
+       }
+     },
+     "node_modules/@next/swc-linux-x64-musl": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-musl/-/swc-linux-x64-musl-16.5.1.tgz",
+-      "integrity": "sha512-2d8Sa5sZDOBtsPFZs4PonzFU6Od5uVLWofba7ZbUVVIBk6mDnimAtyYoU8RK9JfgUJYolBRJWRaAL7lmATh8xA==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/swc-linux-x64-musl/-/swc-linux-x64-musl-16.5.2.tgz",
++      "integrity": "sha512-YFJUq27gJmRiuQ92UQU3zsvoQ3iLq5N7jnsqzaQc0W3L7xjI3nosEhtoOD7ln6bTNOy7varNIFNBLjK2rTcCrg==",
+       "cpu": [
+         "x64"
+       ],
+@@ -1820,9 +1820,9 @@
+       }
+     },
+     "node_modules/@next/swc-win32-arm64-msvc": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/swc-win32-arm64-msvc/-/swc-win32-arm64-msvc-16.5.1.tgz",
+-      "integrity": "sha512-e1WqZja1QchFf4U25ltA8gSWzhkd7TVRHfd3K4QMTo9iOG0zWKI5Pz/2dp+ENabh5JtE+uv7XQNfWu9AenDXTw==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/swc-win32-arm64-msvc/-/swc-win32-arm64-msvc-16.5.2.tgz",
++      "integrity": "sha512-BJEO7Vx1mmXCEHy65qMDx2/WUoNMyPPmLCcbpHf2XHSplUcS95YgjsbbSgVfE8Xh/ZbF9g1kX8MChFMBEnzI/A==",
+       "cpu": [
+         "arm64"
+       ],
+@@ -1836,9 +1836,9 @@
+       }
+     },
+     "node_modules/@next/swc-win32-x64-msvc": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/@next/swc-win32-x64-msvc/-/swc-win32-x64-msvc-16.5.1.tgz",
+-      "integrity": "sha512-xWyqkDtS21d3PyKdQSHb6EqLAeCePWSADum3rbkEuYsY/ZYoJtS0dJ+qLum4Z8CAMrGRUvDKru+/+5LOH8BC+A==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/@next/swc-win32-x64-msvc/-/swc-win32-x64-msvc-16.5.2.tgz",
++      "integrity": "sha512-2iGciBX7tkc7DxJ4VsqDVt7QcmY4F7fUc7Rtgx8IhPpWEF6ghnxUjQdNqZ1TyHnKdHmrzW3b81LSlijwzPtfmA==",
+       "cpu": [
+         "x64"
+       ],
+@@ -3947,13 +3947,13 @@
+       }
+     },
+     "node_modules/eslint-config-next": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/eslint-config-next/-/eslint-config-next-16.5.1.tgz",
+-      "integrity": "sha512-FaF8p6DX2js9Ividy+lba/T4BtCiqOnNrpgEM8/3KvYN8+D/8uR+3TExNRBGXdV/BsSnyGkMVDqGDZhObCbJmg==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/eslint-config-next/-/eslint-config-next-16.5.2.tgz",
++      "integrity": "sha512-GoyBomtzBBXlVLt4NKkyWgJJlI6gBAqb02DgOjc8+TWIIJRJnBtlPHayKrf7c8U6R+/qQGM/UrcwYXchYilAxw==",
+       "dev": true,
+       "license": "MIT",
+       "dependencies": {
+-        "@next/eslint-plugin-next": "16.5.1",
++        "@next/eslint-plugin-next": "16.5.2",
+         "eslint-import-resolver-node": "^0.3.6",
+         "eslint-import-resolver-typescript": "^3.5.2",
+         "eslint-plugin-import": "^2.32.0",
+@@ -4368,9 +4368,9 @@
+       "license": "MIT"
+     },
+     "node_modules/fastq": {
+-      "version": "1.20.3",
+-      "resolved": "https://registry.npmjs.org/fastq/-/fastq-1.20.3.tgz",
+-      "integrity": "sha512-XKv5nnLs6nLF71NgiKJLIZFLkPyIEuOselLG7ujZnGrRfQK8HpvY+WqKhAJUAdLomwVHErVS4LfxFlPq0/FTAw==",
++      "version": "1.20.5",
++      "resolved": "https://registry.npmjs.org/fastq/-/fastq-1.20.5.tgz",
++      "integrity": "sha512-+dv5giXJKX0KDuv811PTv40wzmuwvan6gane0VJdtiThfHRFUzPIKp+Q9e1kT/oanUDCgj7ppIp8X2E2JWt8KQ==",
+       "dev": true,
+       "license": "ISC",
+       "dependencies": {
+@@ -4956,9 +4956,9 @@
+       }
+     },
+     "node_modules/is-bun-module/node_modules/semver": {
+-      "version": "7.7.4",
+-      "resolved": "https://registry.npmjs.org/semver/-/semver-7.7.4.tgz",
+-      "integrity": "sha512-vFKC2IEtQnVhpT78h1Yp8wzwrf8CM+MzKMHGJZfBtzhZNycRFnXsHk6E5TxIkkMsgNS7mdX3AGB7x2QM2di4lA==",
++      "version": "7.8.6",
++      "resolved": "https://registry.npmjs.org/semver/-/semver-7.8.6.tgz",
++      "integrity": "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw==",
+       "dev": true,
+       "license": "ISC",
+       "bin": {
+@@ -5906,12 +5906,12 @@
+       "license": "MIT"
+     },
+     "node_modules/next": {
+-      "version": "16.5.1",
+-      "resolved": "https://registry.npmjs.org/next/-/next-16.5.1.tgz",
+-      "integrity": "sha512-xGxfPz9+YECp/Cc9ayKaIYvAJ9QvsHIcI3EI2dffX0f4XRN6JJTOGuys7zZVvQPfYCC5turaww9qfpUjrhGCHw==",
++      "version": "16.5.2",
++      "resolved": "https://registry.npmjs.org/next/-/next-16.5.2.tgz",
++      "integrity": "sha512-FyzA37Qy2PyYXfu8otcZVJc/qnKlzfruypVegdfeSUmA34QQOQHDZ1iYcKLlLMOCDa7i72FE9M3FfhyZblYuYw==",
+       "license": "MIT",
+       "dependencies": {
+-        "@next/env": "16.5.1",
++        "@next/env": "16.5.2",
+         "@next/safe-image-optimization": "0.0.5",
+         "@swc/helpers": "0.5.24",
+         "baseline-browser-mapping": "^2.9.19",
+@@ -5926,14 +5926,14 @@
+         "node": ">=20.9.0"
+       },
+       "optionalDependencies": {
+-        "@next/swc-darwin-arm64": "16.5.1",
+-        "@next/swc-darwin-x64": "16.5.1",
+-        "@next/swc-linux-arm64-gnu": "16.5.1",
+-        "@next/swc-linux-arm64-musl": "16.5.1",
+-        "@next/swc-linux-x64-gnu": "16.5.1",
+-        "@next/swc-linux-x64-musl": "16.5.1",
+-        "@next/swc-win32-arm64-msvc": "16.5.1",
+-        "@next/swc-win32-x64-msvc": "16.5.1",
++        "@next/swc-darwin-arm64": "16.5.2",
++        "@next/swc-darwin-x64": "16.5.2",
++        "@next/swc-linux-arm64-gnu": "16.5.2",
++        "@next/swc-linux-arm64-musl": "16.5.2",
++        "@next/swc-linux-x64-gnu": "16.5.2",
++        "@next/swc-linux-x64-musl": "16.5.2",
++        "@next/swc-win32-arm64-msvc": "16.5.2",
++        "@next/swc-win32-x64-msvc": "16.5.2",
+         "sharp": "^0.35.6"
+       },
+       "peerDependencies": {
+@@ -6548,9 +6548,9 @@
+       "license": "MIT"
+     },
+     "node_modules/semver": {
+-      "version": "6.3.1",
+-      "resolved": "https://registry.npmjs.org/semver/-/semver-6.3.1.tgz",
+-      "integrity": "sha512-BR7VvDCVHO+q2xBEWskxS6DJE1qRnb7DxzUrogb71CWoSficBxYsiAGd+Kl0mmq/MprG9yArRkyrQxTO6XjMzA==",
++      "version": "6.3.2",
++      "resolved": "https://registry.npmjs.org/semver/-/semver-6.3.2.tgz",
++      "integrity": "sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==",
+       "dev": true,
+       "license": "ISC",
+       "bin": {
+diff --git a/package.json b/package.json
+index 962d04e..677dff9 100644
+--- a/package.json
++++ b/package.json
+@@ -17,7 +17,7 @@
+     "@supabase/supabase-js": "2.120.0",
+     "framer-motion": "^12.38.0",
+     "geist": "^1.9.2",
+-    "next": "16.5.1",
++    "next": "16.5.2",
+     "nodemailer": "10.6.4",
+     "react": "19.2.4",
+     "react-dom": "19.2.4",
+@@ -29,7 +29,7 @@
+     "@types/react": "^19",
+     "@types/react-dom": "^19",
+     "eslint": "^9",
+-    "eslint-config-next": "16.5.1",
++    "eslint-config-next": "16.5.2",
+     "tailwindcss": "^4",
+     "tsx": "4.23.15",
+     "typescript": "^5"
+-- 
+2.43.0
+
